@@ -1,0 +1,512 @@
+diff --git a/src/cpu/o3/BaseO3CPU.py b/src/cpu/o3/BaseO3CPU.py
+index 3c477c1..003551c 100644
+--- a/src/cpu/o3/BaseO3CPU.py
++++ b/src/cpu/o3/BaseO3CPU.py
+@@ -88,6 +88,25 @@ class BaseO3CPU(BaseCPU):
+     fetchQueueSize = Param.Unsigned(
+         32, "Fetch queue size in micro-ops per-thread"
+     )
++    # P2 probe: oracle spin-loop fetch throttle (0 = off = unmodified gem5)
++    spinOracleThrottle = Param.Unsigned(
++        0, "Stall fetch this many cycles after each fetched loop-back "
++        "branch of the parsec_barrier counter spin loop (oracle detector)"
++    )
++    spinOraclePageOffsets = VectorParam.Addr(
++        [0x746, 0x7E0], "Page offsets of the spin-loop back-edge branches"
++    )
++    # P2: window-based spin detector at commit
++    spinDetector = Param.Unsigned(
++        0, "0 = off, 1 = Wells PACT'06 SDB, 2 = counter-tolerant SDB"
++    )
++    spinDetectWindow = Param.Unsigned(1024, "Detector window (insts)")
++    spinDetectThreshold = Param.Unsigned(8, "Unique store/load threshold")
++    spinDetectEntries = Param.Unsigned(8, "Entries per CAM")
++    spinDetectThrottle = Param.Unsigned(
++        0, "Fetch stall cycles per fetched back-edge of the detected loop "
++        "(0 = detect and count only)"
++    )
+ 
+     renameToDecodeDelay = Param.Cycles(1, "Rename to decode delay")
+     iewToDecodeDelay = Param.Cycles(
+diff --git a/src/cpu/o3/commit.cc b/src/cpu/o3/commit.cc
+index 405ea09..da4ca16 100644
+--- a/src/cpu/o3/commit.cc
++++ b/src/cpu/o3/commit.cc
+@@ -110,6 +110,8 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
+       fetchToCommitDelay(params.commitToFetchDelay),
+       renameWidth(params.renameWidth),
+       commitWidth(params.commitWidth),
++      spinHookOn(params.spinDetector > 0 || params.spinOracleThrottle > 0),
++      spinOracleOffsets(params.spinOraclePageOffsets),
+       numThreads(params.numThreads),
+       drainPending(false),
+       drainImminent(false),
+@@ -134,6 +136,11 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
+     }
+ 
+     for (ThreadID tid = 0; tid < MaxThreads; tid++) {
++        spinDet[tid].init(params.spinDetector, params.spinDetectWindow,
++                          params.spinDetectThreshold,
++                          params.spinDetectEntries);
++        spinPrevBr[tid] = false;
++        spinPrevPC[tid] = 0;
+         commitStatus[tid] = Idle;
+         changedROBNumEntries[tid] = false;
+         trapSquash[tid] = false;
+@@ -185,7 +192,18 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
+       ADD_STAT(committedInstType, statistics::units::Count::get(),
+                "Class of committed instruction"),
+       ADD_STAT(commitEligibleSamples, statistics::units::Cycle::get(),
+-               "number cycles where commit BW limit reached")
++               "number cycles where commit BW limit reached"),
++      ADD_STAT(spinWindows, statistics::units::Count::get(),
++               "P2: detector windows evaluated"),
++      ADD_STAT(spinDetWindows, statistics::units::Count::get(),
++               "P2: windows judged as spinning"),
++      ADD_STAT(spinOracleBackEdges, statistics::units::Count::get(),
++               "P2: committed back-edges of the known barrier spin loop"),
++      ADD_STAT(spinOracleCovered, statistics::units::Count::get(),
++               "P2: ... of which the detector had flagged that loop"),
++      ADD_STAT(spinFalseBackEdges, statistics::units::Count::get(),
++               "P2: committed back-edges of a flagged loop that is not the "
++               "known barrier spin loop")
+ {
+     using namespace statistics;
+ 
+@@ -1248,6 +1266,8 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
+     }
+ 
+     updateComInstStats(head_inst);
++    if (spinHookOn)
++        spinCommitHook(head_inst);
+ 
+     DPRINTF(Commit,
+             "[tid:%i] [sn:%llu] Committing instruction with PC %s\n",
+@@ -1344,6 +1364,77 @@ Commit::markCompletedInsts()
+     }
+ }
+ 
++bool
++Commit::isOraclePC(Addr pc) const
++{
++    if (pc >= 0x800000000000ULL)
++        return false;
++    for (Addr off : spinOracleOffsets)
++        if ((pc & 0xfff) == off)
++            return true;
++    return false;
++}
++
++void
++Commit::spinCommitHook(const DynInstPtr &inst)
++{
++    const ThreadID tid = inst->threadNumber;
++    const Addr pc = inst->pcState().instAddr();
++    const bool user = pc < 0x800000000000ULL;
++    SpinDetector &det = spinDet[tid];
++
++    // Memory operations of this micro-op
++    if (det.mode) {
++        if (inst->isStore() && !inst->isAtomic() &&
++            !inst->isStoreConditional() && inst->effAddrValid() &&
++            inst->sqIdx >= 0 && inst->effSize > 0) {
++            det.store(inst->effAddr,
++                      reinterpret_cast<const uint8_t *>(inst->sqIt->data()),
++                      inst->effSize);
++        } else if (inst->isLoad() && user && inst->effAddrValid()) {
++            det.load(inst->effAddr);
++        }
++    }
++
++    // Instruction (macro-op) boundary
++    if (inst->isMicroop() && !inst->isLastMicroop())
++        return;
++
++    // Backward taken direct branch = previous instruction was a direct
++    // non-call branch and we are now at a lower PC.
++    if (spinPrevBr[tid] && pc < spinPrevPC[tid]) {
++        const Addr be = spinPrevPC[tid];
++        det.lastBackEdge = be;
++        const Addr armed = cpu->spinArmedPC(tid);
++        if (isOraclePC(be)) {
++            stats.spinOracleBackEdges++;
++            if (armed == be)
++                stats.spinOracleCovered++;
++        } else if (armed && armed == be) {
++            stats.spinFalseBackEdges++;
++        }
++    }
++    spinPrevBr[tid] = inst->isDirectCtrl() && !inst->isCall();
++    spinPrevPC[tid] = pc;
++
++    bool spin = false;
++    if (det.mode && det.commitInst(user, spin)) {
++        stats.spinWindows++;
++        Addr armed = 0;
++        if (spin) {
++            stats.spinDetWindows++;
++            armed = det.lastBackEdge;
++            if (armed && !isOraclePC(armed) && spinReported.size() < 64 &&
++                spinReported.insert(armed).second) {
++                inform("P2 spin detector (mode %d) flagged a non-barrier "
++                       "loop: back-edge pc %#x\n", det.mode, armed);
++            }
++        }
++        cpu->spinArmedPC(tid) = armed;
++        det.reset();
++    }
++}
++
+ void
+ Commit::updateComInstStats(const DynInstPtr &inst)
+ {
+diff --git a/src/cpu/o3/commit.hh b/src/cpu/o3/commit.hh
+index 5f978c8..4a33115 100644
+--- a/src/cpu/o3/commit.hh
++++ b/src/cpu/o3/commit.hh
+@@ -42,12 +42,14 @@
+ #define __CPU_O3_COMMIT_HH__
+ 
+ #include <queue>
++#include <set>
+ 
+ #include "base/statistics.hh"
+ #include "cpu/exetrace.hh"
+ #include "cpu/inst_seq.hh"
+ #include "cpu/o3/comm.hh"
+ #include "cpu/o3/dyn_inst_ptr.hh"
++#include "cpu/o3/spin_detector.hh"
+ #include "cpu/o3/iew.hh"
+ #include "cpu/o3/limits.hh"
+ #include "cpu/o3/rename_map.hh"
+@@ -396,6 +398,16 @@ class Commit
+     /** Commit width, in instructions. */
+     const unsigned commitWidth;
+ 
++    /** P2: spin detector state (per thread) */
++    bool spinHookOn;
++    SpinDetector spinDet[MaxThreads];
++    bool spinPrevBr[MaxThreads];
++    Addr spinPrevPC[MaxThreads];
++    std::vector<Addr> spinOracleOffsets;
++    std::set<Addr> spinReported;
++    bool isOraclePC(Addr pc) const;
++    void spinCommitHook(const DynInstPtr &inst);
++
+     /** Number of Active Threads */
+     const ThreadID numThreads;
+ 
+@@ -495,6 +507,13 @@ class Commit
+ 
+         /** Number of cycles where the commit bandwidth limit is reached. */
+         statistics::Scalar commitEligibleSamples;
++
++        /** P2 spin detector */
++        statistics::Scalar spinWindows;
++        statistics::Scalar spinDetWindows;
++        statistics::Scalar spinOracleBackEdges;
++        statistics::Scalar spinOracleCovered;
++        statistics::Scalar spinFalseBackEdges;
+     } stats;
+ };
+ 
+diff --git a/src/cpu/o3/cpu.hh b/src/cpu/o3/cpu.hh
+index faa31d6..d6b1f2b 100644
+--- a/src/cpu/o3/cpu.hh
++++ b/src/cpu/o3/cpu.hh
+@@ -96,6 +96,9 @@ class ThreadContext;
+ class CPU : public BaseCPU
+ {
+   public:
++    /** P2: commit-side spin detector arms this fetch-side PC. */
++    Addr &spinArmedPC(ThreadID tid) { return fetch.spinArmedPC[tid]; }
++
+     typedef std::list<DynInstPtr>::iterator ListIt;
+ 
+     friend class ThreadContext;
+diff --git a/src/cpu/o3/fetch.cc b/src/cpu/o3/fetch.cc
+index 03e9b6e..75def60 100644
+--- a/src/cpu/o3/fetch.cc
++++ b/src/cpu/o3/fetch.cc
+@@ -128,6 +128,9 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
+       retryTid(InvalidThreadID),
+       cacheBlkSize(cpu->cacheLineSize()),
+       fetchBufferSize(params.fetchBufferSize),
++      spinDetectThrottle(params.spinDetectThrottle),
++      spinOracleThrottle(params.spinOracleThrottle),
++      spinOraclePageOffsets(params.spinOraclePageOffsets),
+       fetchBufferMask(fetchBufferSize - 1),
+       fetchQueueSize(params.fetchQueueSize),
+       numThreads(params.numThreads),
+@@ -157,6 +160,8 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
+     }
+ 
+     for (int i = 0; i < MaxThreads; i++) {
++        spinStallUntil[i] = Cycles(0);
++        spinArmedPC[i] = 0;
+         fetchStatus[i] = Idle;
+         decoder[i] = nullptr;
+         pc[i].reset(params.isa[0]->newPCState());
+@@ -199,6 +204,12 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
+       ADD_STAT(status, statistics::units::Cycle::get(), "Fetch status cycles"),
+       ADD_STAT(predictedBranches, statistics::units::Count::get(),
+                "Number of branches that fetch has predicted taken"),
++      ADD_STAT(spinBackEdges, statistics::units::Count::get(),
++               "P2 probe: fetched spin-loop back-edge branches (oracle)"),
++      ADD_STAT(spinThrottledCycles, statistics::units::Cycle::get(),
++               "P2 probe: cycles fetch was throttled (oracle or detector)"),
++      ADD_STAT(spinDetBackEdges, statistics::units::Count::get(),
++               "P2: fetched back-edges of the detector-flagged loop"),
+       ADD_STAT(
+           miscStallCycles, statistics::units::Cycle::get(),
+           "Number of cycles fetch has spent waiting on interrupts, or bad "
+@@ -1054,6 +1065,19 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
+     return instruction;
+ }
+ 
++bool
++Fetch::isOracleSpinBackEdge(Addr pc, Addr target) const
++{
++    // Oracle for the parsec_barrier counter spin loop: a user-space,
++    // backward branch at a known page offset (PIE base is page aligned).
++    if (pc >= 0x800000000000ULL || target >= pc)
++        return false;
++    for (Addr off : spinOraclePageOffsets)
++        if ((pc & 0xfff) == off)
++            return true;
++    return false;
++}
++
+ void
+ Fetch::fetch(bool &status_change)
+ {
+@@ -1075,6 +1099,13 @@ Fetch::fetch(bool &status_change)
+         return;
+     }
+ 
++    // P2 probe: oracle spin throttle. Fetch nothing until the stall ends.
++    if ((spinOracleThrottle || spinDetectThrottle) &&
++        cpu->curCycle() < spinStallUntil[tid]) {
++        ++fetchStats.spinThrottledCycles;
++        return;
++    }
++
+     // Check if the FTQ is ready and process the head of the fetch target.
+     // In the non decoupled front-end ftqReady() will always return true;
+     if (!ftqReady(tid, status_change)) {
+@@ -1273,6 +1304,7 @@ Fetch::fetch(bool &status_change)
+                 newMacro |= staticInst->isLastMicroop();
+             }
+ 
++            const Addr inst_pc = this_pc.instAddr();
+             DynInstPtr instruction = buildInst(
+                     tid, staticInst, curMacroop, this_pc, *next_pc, true);
+ 
+@@ -1292,6 +1324,18 @@ Fetch::fetch(bool &status_change)
+ 
+             if (instruction->isControl()) {
+                 cpu->fetchStats[tid]->numBranches++;
++                if (spinOracleThrottle &&
++                    isOracleSpinBackEdge(inst_pc, next_pc->instAddr())) {
++                    ++fetchStats.spinBackEdges;
++                    spinStallUntil[tid] =
++                        cpu->curCycle() + Cycles(spinOracleThrottle);
++                } else if (spinDetectThrottle && spinArmedPC[tid] &&
++                           inst_pc == spinArmedPC[tid] &&
++                           next_pc->instAddr() < inst_pc) {
++                    ++fetchStats.spinDetBackEdges;
++                    spinStallUntil[tid] =
++                        cpu->curCycle() + Cycles(spinDetectThrottle);
++                }
+             }
+             if (predictedBranch) {
+                 DPRINTF(Fetch, "Branch detected with PC = %s -> targ: %s, \n",
+diff --git a/src/cpu/o3/fetch.hh b/src/cpu/o3/fetch.hh
+index 6014b29..e157fbc 100644
+--- a/src/cpu/o3/fetch.hh
++++ b/src/cpu/o3/fetch.hh
+@@ -504,6 +504,18 @@ class Fetch
+     /** The size of the fetch queue in micro-ops */
+     unsigned fetchQueueSize;
+ 
++  public:
++    /** P2: back-edge PC of the loop the commit-side detector flagged */
++    Addr spinArmedPC[MaxThreads];
++  private:
++    unsigned spinDetectThrottle;
++
++    /** P2 probe: oracle spin throttle */
++    unsigned spinOracleThrottle;
++    std::vector<Addr> spinOraclePageOffsets;
++    Cycles spinStallUntil[MaxThreads];
++    bool isOracleSpinBackEdge(Addr pc, Addr target) const;
++
+     /** Queue of fetched instructions. Per-thread to prevent HoL blocking. */
+     std::deque<DynInstPtr> fetchQueue[MaxThreads];
+ 
+@@ -559,6 +571,10 @@ class Fetch
+         statistics::Vector status;
+         /** Stat for total number of predicted branches. */
+         statistics::Scalar predictedBranches;
++        /** P2 probe: spin back-edges seen / cycles fetch was throttled */
++        statistics::Scalar spinBackEdges;
++        statistics::Scalar spinThrottledCycles;
++        statistics::Scalar spinDetBackEdges;
+         /** Total number of cycles spent in any other state. */
+         statistics::Scalar miscStallCycles;
+         /** Total number of cycles spent in waiting for drains. */
+diff --git a/src/cpu/o3/spin_detector.hh b/src/cpu/o3/spin_detector.hh
+new file mode 100644
+index 0000000..368c01e
+--- /dev/null
++++ b/src/cpu/o3/spin_detector.hh
+@@ -0,0 +1,149 @@
++/*
++ * P2: window-based spin detector (header only).
++ *
++ *  mode 1 = Wells et al., PACT'06 Spin Detection Buffer:
++ *    In every window of N committed instructions, count unique stores
++ *    (unique = address OR value differs from the other stores) and, for
++ *    user code, unique loads (address only). Spin if both < threshold.
++ *    Two fully associative CAMs of `entries` entries each.
++ *
++ *  mode 2 = counter-tolerant variant (proposed):
++ *    Same as mode 1, except the store CAM is keyed by address and keeps
++ *    (last value, delta). A store whose value is last value + delta
++ *    (a constant-stride counter such as `volatile i++`) is NOT unique.
++ */
++
++#ifndef __CPU_O3_SPIN_DETECTOR_HH__
++#define __CPU_O3_SPIN_DETECTOR_HH__
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "base/types.hh"
++
++namespace gem5
++{
++namespace o3
++{
++
++class SpinDetector
++{
++  public:
++    struct StoreEnt { Addr addr; uint64_t val; int64_t delta; bool hasDelta; };
++
++    unsigned mode = 0;
++    unsigned window = 1024;
++    unsigned threshold = 8;
++    unsigned entries = 8;
++
++    // window state
++    unsigned nInsts = 0;
++    unsigned uniqStores = 0;
++    unsigned uniqLoads = 0;
++    bool sawUser = false;
++    std::vector<StoreEnt> stores;
++    std::vector<Addr> loads;
++    // most recent committed backward taken branch in this window
++    Addr lastBackEdge = 0;
++
++    void
++    init(unsigned m, unsigned w, unsigned t, unsigned e)
++    {
++        mode = m; window = w; threshold = t; entries = e;
++        reset();
++    }
++
++    void
++    reset()
++    {
++        nInsts = uniqStores = uniqLoads = 0;
++        sawUser = false;
++        stores.clear();
++        loads.clear();
++        lastBackEdge = 0;
++    }
++
++    static uint64_t
++    toVal(const uint8_t *d, unsigned size)
++    {
++        uint64_t v = 0;
++        if (size <= 8) {
++            std::memcpy(&v, d, size);
++        } else {
++            // wide store: FNV-1a hash of the bytes (no stride possible)
++            v = 1469598103934665603ULL;
++            for (unsigned i = 0; i < size; i++)
++                v = (v ^ d[i]) * 1099511628211ULL;
++        }
++        return v;
++    }
++
++    void
++    store(Addr addr, const uint8_t *data, unsigned size)
++    {
++        if (uniqStores >= threshold)
++            return;                      // already "not spinning"
++        uint64_t v = toVal(data, size);
++        if (mode == 1) {
++            for (auto &s : stores)
++                if (s.addr == addr && s.val == v)
++                    return;              // same address and value
++            if (stores.size() < entries)
++                stores.push_back({addr, v, 0, false});
++            uniqStores++;
++            return;
++        }
++        // mode 2: keyed by address, tolerate constant-stride values
++        for (auto &s : stores) {
++            if (s.addr != addr)
++                continue;
++            if (v == s.val)
++                return;                  // silent store
++            int64_t d = (int64_t)(v - s.val);
++            if (size <= 8 && s.hasDelta && d == s.delta) {
++                s.val = v;               // counter step: not unique
++                return;
++            }
++            s.delta = d; s.hasDelta = (size <= 8); s.val = v;
++            uniqStores++;                // first step or irregular change
++            return;
++        }
++        if (stores.size() < entries)
++            stores.push_back({addr, v, 0, false});
++        uniqStores++;
++    }
++
++    void
++    load(Addr addr)
++    {
++        if (uniqLoads >= threshold)
++            return;
++        for (Addr a : loads)
++            if (a == addr)
++                return;
++        if (loads.size() < entries)
++            loads.push_back(addr);
++        uniqLoads++;
++    }
++
++    /**
++     * Count one committed instruction. Returns true at the end of a
++     * window; `spin` then holds the verdict for that window.
++     */
++    bool
++    commitInst(bool user, bool &spin)
++    {
++        sawUser |= user;
++        if (++nInsts < window)
++            return false;
++        spin = uniqStores < threshold &&
++               (!sawUser || uniqLoads < threshold);
++        return true;
++    }
++};
++
++} // namespace o3
++} // namespace gem5
++
++#endif // __CPU_O3_SPIN_DETECTOR_HH__
