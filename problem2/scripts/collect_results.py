@@ -14,7 +14,7 @@ OUT = os.path.join(PROJ, "out")
 RES = os.path.join(PROJ, "problem2", "results")
 
 # 넣는 실험 묶음. p2wb(1차 대기 sweep)는 대기 길이 이름표가 실제와 약 2배 달라 뺐다.
-GROUPS = ("p2probe", "p2chk", "p2wb2", "p2wb3")
+GROUPS = ("p2probe", "p2chk", "p2wb2", "p2wb3", "p2sweep")
 WB_POINT = re.compile(r"_(w\d+(?:us|ms))_")
 REP = re.compile(r"_r(\d+)$")
 STAT_KEYS = ("quiesceCycles", "spinThrottledCycles", "spinWindows", "spinDetWindows")
@@ -151,9 +151,18 @@ def main():
             "wb_args", "wb_spinmax", "wb_point", "rep", "completed", "roi_ms", "insts", "ipc",
             "power_W", "dynamic_W", "leakage_W", "energy_J", "peak_C", "avg_C",
             "sleep_pct", "throttled_pct", "spin_windows", "spin_det_windows"]
-    with open(os.path.join(RES, "p2_runs.csv"), "w", newline="") as f:
+    # 실행이 여러 컴퓨터에 나뉘어 있다. 이 컴퓨터의 out/에 없는 실행은 기존 줄을 그대로 둔다.
+    here = {r["name"] for r in runs}
+    runs_csv, rounds_csv = os.path.join(RES, "p2_runs.csv"), os.path.join(RES, "wb_rounds.csv")
+    if os.path.exists(runs_csv):
+        runs += [r for r in csv.DictReader(open(runs_csv)) if r["name"] not in here]
+        runs.sort(key=lambda r: r["name"])
+    if os.path.exists(rounds_csv):
+        rounds += [r for r in list(csv.reader(open(rounds_csv)))[1:] if r[0] not in here]
+        rounds.sort(key=lambda r: r[0])  # 안정 정렬이라 실행 안의 라운드 순서는 유지된다
+    with open(runs_csv, "w", newline="") as f:
         w = csv.DictWriter(f, cols); w.writeheader(); w.writerows(runs)
-    with open(os.path.join(RES, "wb_rounds.csv"), "w", newline="") as f:
+    with open(rounds_csv, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["name", "variant", "wb_point", "rep", "round",
                     "skew_us", "wait_us", "exit_mean_us", "exit_max_us"])
