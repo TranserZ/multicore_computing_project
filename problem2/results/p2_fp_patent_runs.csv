@@ -8,8 +8,12 @@ p2fp_det3,p2fp,fpbench,1,4,gem5_p2,parsec.img,detect_only_patent,3,,,,,,,,1,23.7
 p2fp_det3_t140,p2fp,fpbench,1,4,gem5_p2,parsec.img,patent_rule_throttle,3,140,,,,,,,1,42.142,8232525.0,0.11781740011383136,1.953395454,0.493092075,1.460303379,0.08232,46.58000000000004,46.1095128047946,44.83,46.7,600288,28
 p2fp_det4,p2fp,fpbench,1,4,gem5_p2,parsec.img,detect_only_proposed_poll,4,,,,,,,,1,24.005,9423679.0,0.7458485828315067,2.098014348,0.6377109689999999,1.460303379,0.05036,46.69,46.19193800158658,82.554,0.0,9202,4849
 p2fp_det4_t140,p2fp,fpbench,1,4,gem5_p2,parsec.img,proposed_poll_throttle,4,140,,,,,,,1,39.441,8167785.0,0.14163540623223983,1.958035156,0.49773177700000004,1.460303379,0.07723,46.58000000000004,46.11217692673647,51.364,39.368,7976,4086
+p2pat_bs_c8_det3,p2pat,blackscholes,8,4,gem5_p2,parsec.img,detect_only_patent,3,,,2,,,,,0,3.0,,,,,,,,,2.11,0.0,401353,11
+p2pat_bs_c8_det4,p2pat,blackscholes,8,4,gem5_p2,parsec.img,detect_only_proposed_poll,4,,,2,,,,,0,3.0,,,,,,,,,6.054,0.0,113593,53
 p2pat_canneal_c8_det3,p2pat,canneal,8,4,gem5_p2,parsec.img,detect_only_patent,3,,,2,,,,,0,3.0,,,,,,,,,12.025,0.0,308105,38
 p2pat_canneal_c8_det4,p2pat,canneal,8,4,gem5_p2,parsec.img,detect_only_proposed_poll,4,,,2,,,,,0,3.0,,,,,,,,,13.219,0.0,13743,44
+p2pat_fm_c8_det3,p2pat,freqmine,8,4,gem5_p2,parsec.img,detect_only_patent,3,,,2,,,,,0,3.0,,,,,,,,,57.168,0.0,253072,13
+p2pat_fm_c8_det4,p2pat,freqmine,8,4,gem5_p2,parsec.img,detect_only_proposed_poll,4,,,2,,,,,0,3.0,,,,,,,,,73.169,0.0,11675,12
 p2pat_sc_c8_det3,p2pat,streamcluster,8,4,gem5_p2,parsec.img,detect_only_patent,3,,,2,,,,,0,3.0,,,,,,,,,52.239,0.0,4369444,173
 p2pat_sc_c8_det3_full,p2pat,streamcluster,8,4,gem5_p2,parsec.img,detect_only_patent,3,,,,,,,,0,,,,,,,,,,,,,
 p2pat_sc_c8_det3_t140_r1,p2pat,streamcluster,8,4,gem5_p2,parsec.img,patent_rule_throttle,3,140,,,,,,1,0,,,,,,,,,,,,,

@@ -16,7 +16,7 @@
 | 차이는 어디에 있나 | **동작(action)** | 특허는 코어를 끄고, 깨울 때 "끄지 않았다면 됐을 상태"로 맞춘다(청구항 1). 실행 시간이 그대로라 너무 빨리 잠드는 문제는 남는다. 우리는 spin을 늦춰서 잠드는 시점을 바꾼다 (§1-3) |
 | 오탐: 진짜 계산을 spin으로 잡는가 | **잡는다. 늦추기를 켜면 그 루프가 4–35배 느려진다** | fpbench 계산 루프 7개 중 제안(mode 2)은 5개를 잡는다 (§2-1) |
 | 오탐을 줄일 수 있나 | **일부. mode 4(polling 조건)가 2개를 뺀다** | mode 4는 레지스터 계산 루프와 volatile 카운터 루프를 빼고, barrier 재현율 99.5%를 유지한다 (§2-1, §2-2) |
-| PARSEC 사용자 코드 오탐 | mode 2·4는 0건. 특허 규칙은 libc 루프 1곳 | 나머지는 모두 커널. 진짜 대기와 오탐을 함수별로 나눴다 (§2-2) |
+| PARSEC 사용자 코드 오탐 | mode 2·4는 0건(4개 벤치마크). 특허 규칙은 libc 루프 1곳 | 나머지는 모두 커널. 진짜 대기와 오탐을 함수별로 나눴다 (§2-2) |
 
 ## 1. 특허 테스트: NXP US10963036B2
 
@@ -134,7 +134,10 @@ O = 감지됨(감지만 한 실행), 배수 = 늦추기 140을 켰을 때 baseli
 | canneal, mode 4 | 2 | 0 (0) | rwsem_spin_on_owner, get_page_from_freelist |
 | streamcluster, 특허 | 4 | 10,316 (20) | libc 루프 1곳, try_to_wake_up, queued_spin_lock_slowpath, ktime_get |
 | streamcluster, mode 4 | 5 | 12,753 (0) | try_to_wake_up, queued_spin_lock_slowpath ×2, ktime_get, get_page_from_freelist |
-| blackscholes, freqmine | 확인 중 | | |
+| blackscholes, 특허 | 3 | 4,736 (26) | libc 루프 (프로세스 2개), queued_spin_lock_slowpath |
+| blackscholes, mode 4 | 6 | 9,089 (0) | try_to_wake_up, queued_spin_lock_slowpath ×3, unmap_page_range, n_tty_write |
+| freqmine, 특허 | 4 | 5,753 (26) | libc 루프 (프로세스 2개), queued_spin_lock_slowpath, ktime_get_update_offsets_now |
+| freqmine, mode 4 | 1 | 2,447 (0) | queued_spin_lock_slowpath |
 
 커널 PC 분류 (이번 실행 + TranserZ의 mode 2 실행):
 
@@ -143,14 +146,13 @@ O = 감지됨(감지만 한 실행), 배수 = 늦추기 140을 켰을 때 baseli
 | 진짜 대기 | queued_spin_lock_slowpath, rwsem_spin_on_owner, try_to_wake_up(+0xdf, `p->on_cpu` 대기), ktime_get / ktime_get_update_offsets_now (seqlock 재시도), delay_loop (udelay), smp_call_function_* (IPI 대기) | 다른 코어가 바꿀 값을 읽으며 기다린다 |
 | 오탐 | get_page_from_freelist, unmap_page_range, free_pages_and_swap_cache, change_protection, release_pages, ext4_search_dir, n_tty_write, __crc32c_le, jbd2_* | 짧은 계산·탐색 루프. 반복 안에서 store가 적고 load 주소가 몇 개뿐이다 |
 
-- 사용자 코드에서 잡힌 것은 특허 규칙의 libc 루프 1곳뿐이다(back-edge 20개). 크기가 작아 영향이 없다.
+- 사용자 코드에서 잡힌 것은 특허 규칙의 libc 루프 1곳뿐이다. 모든 프로그램에서 같은 페이지 오프셋(0xad0)이고, 실행당 back-edge 20–26개라 영향이 없다. mode 4는 4개 벤치마크 모두 사용자 코드 0건이다.
 - 커널 오탐 비용 상한은 TranserZ 메모처럼 back-edge 수 × 140 cycle로 계산한다. 2 ms 실행 기준 전체 cycle의 1% 미만이다.
 - PARSEC 4개를 ROI 전체로 돌린 시간·전력 비교(실측 손해)는 임형준의 회귀 실험과 겹친다. 그 결과를 쓴다.
 
 ## 3. 남은 일
 
 - streamcluster 전체 실행 3개(특허 감지만, 특허 + 늦추기, mode 4 + 늦추기)를 마치고 §1-3 표를 채운다. 특허 감지만 한 실행에 `nxp_estimate.py`를 적용해 특허식 동작의 전력·온도를 낸다.
-- blackscholes, freqmine 2 ms 감지만 (mode 3, 4).
 - 반복 측정: 지금은 구성마다 1회다. 시간이 되면 2회째를 돌린다.
 
 ## 진행 기록
