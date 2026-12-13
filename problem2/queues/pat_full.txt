@@ -1,0 +1,7 @@
+# streamcluster 8코어 ROI 전체
+#  det3 감지만      : 특허 규칙이 잡는 spin 시간(spinArmedCycles) -> 특허식 동작(코어 끄기, 시간 보존)의 에너지 추정
+#  det3 + 늦추기 140 : 특허의 감지 규칙 + 우리 동작
+#  det4 + 늦추기 140 : 개선안(polling load 조건)도 이득을 유지하는가
+p2pat_sc_c8_det3_full      p2 streamcluster 8 --spin-detector 3
+p2pat_sc_c8_det3_t140_r1   p2 streamcluster 8 --spin-detector 3 --spin-detect-throttle 140
+p2pat_sc_c8_det4_t140_r1   p2 streamcluster 8 --spin-detector 4 --spin-detect-throttle 140

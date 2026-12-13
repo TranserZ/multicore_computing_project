@@ -1,0 +1,17 @@
+name,group,benchmark,cores,width,gem5,disk,variant,detector_mode,detect_throttle_cyc,oracle_throttle_cyc,roi_max_ms,wb_args,wb_spinmax,wb_point,rep,completed,roi_ms,insts,ipc,power_W,dynamic_W,leakage_W,energy_J,peak_C,avg_C,sleep_pct,throttled_pct,spin_windows,spin_det_windows
+p2fp_base,p2fp,fpbench,1,4,gem5,parsec.img,baseline,,,,,,,,,1,24.203,8208483.0,0.7237113947420277,2.057721602,0.597418223,1.460303379,0.0498,46.660000000000025,46.1703629046903,84.48,0.0,0,0
+p2fp_det1,p2fp,fpbench,1,4,gem5_p2,parsec.img,detect_only_wells,1,,,,,,,,1,24.121,8196639.0,0.7233836358772783,2.0579884219999998,0.5976850429999999,1.460303379,0.04964,46.660000000000025,46.1703629046903,84.444,0.0,8004,2180
+p2fp_det1_t140,p2fp,fpbench,1,4,gem5_p2,parsec.img,original_wells_throttle,1,140,,,,,,,1,26.551,8156930.0,0.4532350687712468,2.02070253,0.5603991509999999,1.460303379,0.05365,46.629999999999995,46.14947096558774,77.506,8.789,7965,2179
+p2fp_det2,p2fp,fpbench,1,4,gem5_p2,parsec.img,detect_only_proposed,2,,,,,,,,1,23.537,8199161.0,0.7256258787498452,2.064053312,0.6037499329999999,1.460303379,0.04858,46.660000000000025,46.17277640611652,84.096,0.0,8006,5307
+p2fp_det2_t140,p2fp,fpbench,1,4,gem5_p2,parsec.img,proposed_i1,2,140,,,,,,,1,44.021,8162663.0,0.11211891815432966,1.944997874,0.484694495,1.460303379,0.08562,46.57000000000005,46.10459042816269,44.971,46.993,7971,5291
+p2fp_det3,p2fp,fpbench,1,4,gem5_p2,parsec.img,detect_only_patent,3,,,,,,,,1,23.744,8193117.0,0.7240232210805545,2.0617364609999997,0.6014330819999999,1.460303379,0.04895,46.660000000000025,46.17277640611652,84.215,0.0,599700,8
+p2fp_det3_t140,p2fp,fpbench,1,4,gem5_p2,parsec.img,patent_rule_throttle,3,140,,,,,,,1,42.142,8232525.0,0.11781740011383136,1.953395454,0.493092075,1.460303379,0.08232,46.58000000000004,46.1095128047946,44.83,46.7,600288,28
+p2fp_det4,p2fp,fpbench,1,4,gem5_p2,parsec.img,detect_only_proposed_poll,4,,,,,,,,1,24.005,9423679.0,0.7458485828315067,2.098014348,0.6377109689999999,1.460303379,0.05036,46.69,46.19193800158658,82.554,0.0,9202,4849
+p2fp_det4_t140,p2fp,fpbench,1,4,gem5_p2,parsec.img,proposed_poll_throttle,4,140,,,,,,,1,39.441,8167785.0,0.14163540623223983,1.958035156,0.49773177700000004,1.460303379,0.07723,46.58000000000004,46.11217692673647,51.364,39.368,7976,4086
+p2pat_canneal_c8_det3,p2pat,canneal,8,4,gem5_p2,parsec.img,detect_only_patent,3,,,2,,,,,0,3.0,,,,,,,,,12.025,0.0,308105,38
+p2pat_canneal_c8_det4,p2pat,canneal,8,4,gem5_p2,parsec.img,detect_only_proposed_poll,4,,,2,,,,,0,3.0,,,,,,,,,13.219,0.0,13743,44
+p2pat_sc_c8_det3,p2pat,streamcluster,8,4,gem5_p2,parsec.img,detect_only_patent,3,,,2,,,,,0,3.0,,,,,,,,,52.239,0.0,4369444,173
+p2pat_sc_c8_det3_full,p2pat,streamcluster,8,4,gem5_p2,parsec.img,detect_only_patent,3,,,,,,,,0,,,,,,,,,,,,,
+p2pat_sc_c8_det3_t140_r1,p2pat,streamcluster,8,4,gem5_p2,parsec.img,patent_rule_throttle,3,140,,,,,,1,0,,,,,,,,,,,,,
+p2pat_sc_c8_det4,p2pat,streamcluster,8,4,gem5_p2,parsec.img,detect_only_proposed_poll,4,,,2,,,,,0,3.0,,,,,,,,,37.465,0.0,66260,57727
+p2pat_sc_c8_det4_t140_r1,p2pat,streamcluster,8,4,gem5_p2,parsec.img,proposed_poll_throttle,4,140,,,,,,1,0,,,,,,,,,,,,,

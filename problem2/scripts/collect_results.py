@@ -55,9 +55,11 @@ def variant(args):
     if othr:
         return "oracle_throttle"
     if det and dthr:
-        return {1: "original_wells_throttle", 2: "proposed_i1"}[det]
+        return {1: "original_wells_throttle", 2: "proposed_i1", 3: "patent_rule_throttle",
+                4: "proposed_poll_throttle"}[det]
     if det:
-        return {1: "detect_only_wells", 2: "detect_only_proposed"}[det]
+        return {1: "detect_only_wells", 2: "detect_only_proposed", 3: "detect_only_patent",
+                4: "detect_only_proposed_poll"}[det]
     return "p2_off"
 
 
@@ -96,8 +98,17 @@ def wb_rounds(d, roi_s):
 
 
 def main():
+    # 다른 사람이 돌린 실행은 그 사람의 out/에만 있다. 이 컴퓨터의 out/로 p2_runs.csv를
+    # 덮어쓰지 않도록, 묶음과 파일 이름을 고를 수 있게 한다.
+    #   python3 collect_results.py --groups p2fp,p2pat --out p2_fp_patent_runs.csv
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--groups", default=",".join(GROUPS))
+    ap.add_argument("--out", default="p2_runs.csv")
+    a = ap.parse_args()
+    groups = a.groups.split(",")
     runs, rounds = [], []
-    dirs = sorted(d for g in GROUPS for d in glob.glob(os.path.join(OUT, g + "_*"))
+    dirs = sorted(d for g in groups for d in glob.glob(os.path.join(OUT, g + "_*"))
                   if os.path.isdir(d) and "_hang" not in d and "stuck" not in d)
     for d in dirs:
         name = os.path.basename(d)
@@ -151,8 +162,11 @@ def main():
             "wb_args", "wb_spinmax", "wb_point", "rep", "completed", "roi_ms", "insts", "ipc",
             "power_W", "dynamic_W", "leakage_W", "energy_J", "peak_C", "avg_C",
             "sleep_pct", "throttled_pct", "spin_windows", "spin_det_windows"]
-    with open(os.path.join(RES, "p2_runs.csv"), "w", newline="") as f:
+    with open(os.path.join(RES, a.out), "w", newline="") as f:
         w = csv.DictWriter(f, cols); w.writeheader(); w.writerows(runs)
+    if not rounds:
+        print(f"{len(runs)} runs -> {os.path.relpath(RES, PROJ)}/{a.out}")
+        return
     with open(os.path.join(RES, "wb_rounds.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["name", "variant", "wb_point", "rep", "round",

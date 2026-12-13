@@ -43,7 +43,8 @@ p = argparse.ArgumentParser()
 p.add_argument(
     "--benchmark",
     required=True,
-    choices=["blackscholes", "canneal", "freqmine", "streamcluster", "waitbench"],
+    choices=["blackscholes", "canneal", "freqmine", "streamcluster", "waitbench",
+             "fpbench"],
 )
 p.add_argument("--size", default="simsmall")
 p.add_argument("--cores", type=int, default=1)
@@ -78,6 +79,8 @@ p.add_argument("--spin-detect-threshold", type=int, default=8)
 p.add_argument("--wb-args", default="8 10 50 200")
 # spin limit compiled into the microbenchmark's parsec_barrier (35000 = PARSEC)
 p.add_argument("--wb-spinmax", type=int, default=35000)
+# P2 false-positive microbenchmark (--benchmark fpbench): iteration scale
+p.add_argument("--fpb-scale", type=int, default=5)
 p.add_argument("--kernel", required=True)
 p.add_argument("--disk", required=True)
 args = p.parse_args()
@@ -154,6 +157,23 @@ if args.benchmark == "waitbench":
         + f"./wb {args.wb_args}\n" * (args.warmup_runs + 1)
         + "sleep 5\nm5 exit\n"
     )
+elif args.benchmark == "fpbench":
+    # Build the false-positive microbenchmark inside the guest (PARSEC gcc
+    # flags, -no-pie so the flagged PCs map to kernels with `nm`).
+    _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "..", "bench", "fpbench.cpp")).read()
+    _P = "/home/gem5/parsec-benchmark"
+    _H = f"{_P}/pkgs/libs/hooks/inst/amd64-linux.gcc-hooks"
+    _F = ("-O3 -g -funroll-loops -fprefetch-loop-arrays -fpermissive "
+          "-fno-exceptions -no-pie -DENABLE_PARSEC_HOOKS")
+    command = (
+        "mkdir -p /tmp/fpb && cd /tmp/fpb\n"
+        "cat > fpbench.cpp <<'FPBEOF'\n" + _src + "FPBEOF\n"
+        f"g++ {_F} -I{_H}/include fpbench.cpp {_H}/lib/libhooks.a -o fpb\n"
+        "echo FPB_NM_BEGIN; nm -n -C fpb | grep -E ' [Tt] (k[0-9]|w[0-9])'; echo FPB_NM_END\n"
+        + f"./fpb {args.fpb_scale}\n" * (args.warmup_runs + 1)
+        + "sleep 5\nm5 exit\n"
+    )
 else:
     run_cmd = (
         f"parsecmgmt -a run -p {args.benchmark} -c gcc-hooks "
@@ -201,7 +221,7 @@ def on_workend():
     roi["end"] = m5.curTick()
     print(f"[ROI] end at tick {roi['end']}: dump stats")
     m5.stats.dump()
-    if args.benchmark == "waitbench":
+    if args.benchmark in ("waitbench", "fpbench"):
         # waitbench prints its per-round timing after the ROI. Keep the ROI
         # stats aside, switch back to KVM and run to `m5 exit` so the print
         # finishes. run_variant.sh puts stats_roi.txt back as stats.txt.

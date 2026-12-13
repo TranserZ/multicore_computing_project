@@ -1,0 +1,10 @@
+# 오탐 마이크로벤치마크 (fpbench, 1코어, 전체 ROI). 감지만(throttle 0)과 늦추기(140) 모두
+p2fp_base        orig fpbench 1
+p2fp_det1        p2   fpbench 1 --spin-detector 1
+p2fp_det2        p2   fpbench 1 --spin-detector 2
+p2fp_det3        p2   fpbench 1 --spin-detector 3
+p2fp_det4        p2   fpbench 1 --spin-detector 4
+p2fp_det1_t140   p2   fpbench 1 --spin-detector 1 --spin-detect-throttle 140
+p2fp_det2_t140   p2   fpbench 1 --spin-detector 2 --spin-detect-throttle 140
+p2fp_det3_t140   p2   fpbench 1 --spin-detector 3 --spin-detect-throttle 140
+p2fp_det4_t140   p2   fpbench 1 --spin-detector 4 --spin-detect-throttle 140
