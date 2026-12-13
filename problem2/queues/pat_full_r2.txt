@@ -1,0 +1,4 @@
+# streamcluster 8코어 ROI 전체, 2회째 (편차 확인)
+p2pat_sc_c8_det3_full_r2   p2 streamcluster 8 --spin-detector 3
+p2pat_sc_c8_det3_t140_r2   p2 streamcluster 8 --spin-detector 3 --spin-detect-throttle 140
+p2pat_sc_c8_det4_t140_r2   p2 streamcluster 8 --spin-detector 4 --spin-detect-throttle 140

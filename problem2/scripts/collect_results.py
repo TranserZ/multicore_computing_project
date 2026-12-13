@@ -109,7 +109,10 @@ def main():
     groups = a.groups.split(",")
     runs, rounds = [], []
     dirs = sorted(d for g in groups for d in glob.glob(os.path.join(OUT, g + "_*"))
-                  if os.path.isdir(d) and "_hang" not in d and "stuck" not in d)
+                  if os.path.isdir(d) and "_hang" not in d and "stuck" not in d
+                  and "_killed" not in d
+                  # nxp_estimate.py가 만든 추정(gem5 실행 아님)은 넣지 않는다
+                  and os.path.exists(os.path.join(d, "gem5_stdout.log")))
     for d in dirs:
         name = os.path.basename(d)
         args = cmdline(d)
