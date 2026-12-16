@@ -44,7 +44,7 @@ p.add_argument(
     "--benchmark",
     required=True,
     choices=["blackscholes", "canneal", "freqmine", "streamcluster", "waitbench",
-             "fpbench"],
+             "fpbench", "fpsuite"],
 )
 p.add_argument("--size", default="simsmall")
 p.add_argument("--cores", type=int, default=1)
@@ -73,6 +73,9 @@ p.add_argument("--spin-oracle-throttle", type=int, default=0)
 # P2: window spin detector (0 off, 1 Wells SDB, 2 counter-tolerant) and its fetch stall
 p.add_argument("--spin-detector", type=int, default=0)
 p.add_argument("--spin-detect-throttle", type=int, default=0)
+# P2: NXP 특허의 동작(코어 끄기 + 깨울 때 상태 맞추기). --spin-detector 3과 함께 쓴다.
+p.add_argument("--spin-gate", type=int, default=0)
+p.add_argument("--spin-gate-wake-latency", type=int, default=0)
 p.add_argument("--spin-detect-window", type=int, default=1024)
 p.add_argument("--spin-detect-threshold", type=int, default=8)
 # P2 wait-length microbenchmark (--benchmark waitbench): "T R BASE EXTRA"
@@ -127,6 +130,9 @@ for core in processor._switchable_cores["switch"]:
         cpu.spinDetectThrottle = args.spin_detect_throttle
         cpu.spinDetectWindow = args.spin_detect_window
         cpu.spinDetectThreshold = args.spin_detect_threshold
+    if args.spin_gate:
+        cpu.spinGate = True
+        cpu.spinGateWakeLatency = args.spin_gate_wake_latency
 
 board = X86Board(
     clk_freq=args.clock,
@@ -157,11 +163,11 @@ if args.benchmark == "waitbench":
         + f"./wb {args.wb_args}\n" * (args.warmup_runs + 1)
         + "sleep 5\nm5 exit\n"
     )
-elif args.benchmark == "fpbench":
+elif args.benchmark in ("fpbench", "fpsuite"):
     # Build the false-positive microbenchmark inside the guest (PARSEC gcc
     # flags, -no-pie so the flagged PCs map to kernels with `nm`).
     _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                             "..", "bench", "fpbench.cpp")).read()
+                             "..", "bench", args.benchmark + ".cpp")).read()
     _P = "/home/gem5/parsec-benchmark"
     _H = f"{_P}/pkgs/libs/hooks/inst/amd64-linux.gcc-hooks"
     _F = ("-O3 -g -funroll-loops -fprefetch-loop-arrays -fpermissive "
@@ -170,7 +176,7 @@ elif args.benchmark == "fpbench":
         "mkdir -p /tmp/fpb && cd /tmp/fpb\n"
         "cat > fpbench.cpp <<'FPBEOF'\n" + _src + "FPBEOF\n"
         f"g++ {_F} -I{_H}/include fpbench.cpp {_H}/lib/libhooks.a -o fpb\n"
-        "echo FPB_NM_BEGIN; nm -n -C fpb | grep -E ' [Tt] (k[0-9]|w[0-9])'; echo FPB_NM_END\n"
+        "echo FPB_NM_BEGIN; nm -n -C fpb | grep -E ' [TtWw] .*[ksw][0-9]+_'; echo FPB_NM_END\n"
         + f"./fpb {args.fpb_scale}\n" * (args.warmup_runs + 1)
         + "sleep 5\nm5 exit\n"
     )
@@ -221,7 +227,7 @@ def on_workend():
     roi["end"] = m5.curTick()
     print(f"[ROI] end at tick {roi['end']}: dump stats")
     m5.stats.dump()
-    if args.benchmark in ("waitbench", "fpbench"):
+    if args.benchmark in ("waitbench", "fpbench", "fpsuite"):
         # waitbench prints its per-round timing after the ROI. Keep the ROI
         # stats aside, switch back to KVM and run to `m5 exit` so the print
         # finishes. run_variant.sh puts stats_roi.txt back as stats.txt.

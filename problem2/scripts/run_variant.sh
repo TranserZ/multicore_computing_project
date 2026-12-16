@@ -13,7 +13,7 @@ if [[ $GEM5 == p2 ]]; then BIN=/proj/$P2DIR/build/X86/gem5.opt; CFG=/proj/proble
 else BIN=/proj/tools/gem5/build/X86/gem5.opt; CFG=/proj/problem1/configs/gem5_config.py; fi
 # waitbench (마이크로벤치마크)는 P2 config에만 있다. 원본 gem5로 돌릴 때도 P2 config를 쓴다
 # (P2 기능이 모두 꺼져 있으면 P2 파라미터를 설정하지 않으므로 원본 gem5에서도 동작한다).
-[[ $BENCH == waitbench || $BENCH == fpbench ]] && CFG=/proj/problem2/configs/gem5_config_p2.py
+[[ $BENCH == waitbench || $BENCH == fpbench || $BENCH == fpsuite ]] && CFG=/proj/problem2/configs/gem5_config_p2.py
 mkdir -p "$PROJ/out/$NAME/gem5"
 echo "GEM5=$GEM5 DISK=$DISK args=$*" > "$PROJ/out/$NAME/variant.txt"
 docker run --rm --name "p2run_$NAME" -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PROJ:/proj" -w /proj \
@@ -26,10 +26,10 @@ G=$PROJ/out/$NAME/gem5
 if [[ -f $G/stats_roi.txt ]]; then mv "$G/stats.txt" "$G/stats_full.txt"; mv "$G/stats_roi.txt" "$G/stats.txt"; fi
 [[ "$*" == *roi-max-ms* ]] && exit 0
 # 파이프라인은 PARSEC 이름만 받는다. waitbench는 이름표로 streamcluster를 넘기고 결과의 이름을 고친다.
-PB=$BENCH; [[ $BENCH == waitbench || $BENCH == fpbench ]] && PB=streamcluster
+PB=$BENCH; [[ $BENCH == waitbench || $BENCH == fpbench || $BENCH == fpsuite ]] && PB=streamcluster
 python3 "$PROJ/problem1/scripts/run_whole_pipeline.py" --benchmark "$PB" --cores "$CORES" \
   --width 4 --name "$NAME" --skip-gem5 --no-record > "$PROJ/out/$NAME/pipeline.log" 2>&1
-if [[ $BENCH == waitbench || $BENCH == fpbench ]]; then
+if [[ $BENCH == waitbench || $BENCH == fpbench || $BENCH == fpsuite ]]; then
   python3 - "$PROJ/out/$NAME/result.json" "$*" "$BENCH" <<'PY'
 import json, sys
 p = sys.argv[1]; r = json.load(open(p))

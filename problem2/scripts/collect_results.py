@@ -54,6 +54,8 @@ def variant(args):
         return "baseline"
     if othr:
         return "oracle_throttle"
+    if int(opt(args, "--spin-gate", 0) or 0):
+        return "patent_gate"
     if det and dthr:
         return {1: "original_wells_throttle", 2: "proposed_i1", 3: "patent_rule_throttle",
                 4: "proposed_poll_throttle"}[det]
