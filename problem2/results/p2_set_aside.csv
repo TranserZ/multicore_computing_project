@@ -1,0 +1,12 @@
+name,benchmark,cores,width,variant,roi_ms
+p2sweep_canneal_c8_w8_i1_r3_idlecore,canneal,8,8,i1,88.434
+p2sweep_canneal_c8_w2_i1_r3,canneal,8,2,i1,73.560
+p2sweep_canneal_c8_w4_base,canneal,8,4,base,60.293
+p2sweep_canneal_c8_w4_i1_r2,canneal,8,4,i1,55.195
+p2sweep_canneal_c8_w4_i1_r3,canneal,8,4,i1,63.524
+p2sweep_canneal_c8_w8_i1,canneal,8,8,i1,53.437
+p2sweep_streamcluster_c4_w8_i1_r3,streamcluster,4,8,i1,104.996
+p2sweep_streamcluster_c8_w4_base,streamcluster,8,4,base,130.429
+p2sweep_streamcluster_c8_w4_base_r2,streamcluster,8,4,base,330.206
+p2sweep_streamcluster_c8_w4_base_r3,streamcluster,8,4,base,179.162
+p2sweep_streamcluster_c8_w4_base_r4,streamcluster,8,4,base,84.582

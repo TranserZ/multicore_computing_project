@@ -16,3 +16,6 @@ tools_p2/
 # Word 문서 (보고서 원고)
 *.docx
 *.docx:Zone.Identifier
+
+# 논문 PDF
+/pdf/
