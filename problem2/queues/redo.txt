@@ -1,0 +1,9 @@
+# 부팅 멈춤으로 다시 돌리는 실행 (12/13 19:40)
+p2pat_sc_c8_det3_full      p2 streamcluster 8 --spin-detector 3
+p2pat_sc_c8_det3_t140_r1   p2 streamcluster 8 --spin-detector 3 --spin-detect-throttle 140
+p2fp_det1_t140   p2   fpbench 1 --spin-detector 1 --spin-detect-throttle 140
+p2fp_det4_t140   p2   fpbench 1 --spin-detector 4 --spin-detect-throttle 140
+p2pat_bs_c8_det3      p2 blackscholes 8 --spin-detector 3 --roi-max-ms 2
+p2pat_bs_c8_det4      p2 blackscholes 8 --spin-detector 4 --roi-max-ms 2
+p2pat_fm_c8_det3      p2 freqmine 8 --spin-detector 3 --roi-max-ms 2
+p2pat_fm_c8_det4      p2 freqmine 8 --spin-detector 4 --roi-max-ms 2

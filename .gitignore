@@ -12,3 +12,12 @@ __pycache__/
 
 # Claude
 .claude/
+# Problem 2: 오탐·특허 실험용 gem5 빌드 (tools/가 root 소유일 때)
+tools_p2/
+
+# Word 문서 (보고서 원고)
+*.docx
+*.docx:Zone.Identifier
+
+# 논문 PDF
+/pdf/

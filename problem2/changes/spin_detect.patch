@@ -1,0 +1,1306 @@
+diff --git a/src/cpu/o3/BaseO3CPU.py b/src/cpu/o3/BaseO3CPU.py
+index 3c477c1..73ae8df 100644
+--- a/src/cpu/o3/BaseO3CPU.py
++++ b/src/cpu/o3/BaseO3CPU.py
+@@ -88,6 +88,33 @@ class BaseO3CPU(BaseCPU):
+     fetchQueueSize = Param.Unsigned(
+         32, "Fetch queue size in micro-ops per-thread"
+     )
++    # P2 probe: oracle spin-loop fetch throttle (0 = off = unmodified gem5)
++    spinOracleThrottle = Param.Unsigned(
++        0, "Stall fetch this many cycles after each fetched loop-back "
++        "branch of the parsec_barrier counter spin loop (oracle detector)"
++    )
++    spinOraclePageOffsets = VectorParam.Addr(
++        [0x746, 0x7E0], "Page offsets of the spin-loop back-edge branches"
++    )
++    # P2: window-based spin detector at commit
++    spinDetector = Param.Unsigned(
++        0, "0 = off, 1 = Wells PACT'06 SDB, 2 = counter-tolerant SDB, "
++        "3 = NXP US10963036B2 loop rule, 4 = counter-tolerant + polling load"
++    )
++    spinDetectWindow = Param.Unsigned(1024, "Detector window (insts)")
++    spinDetectThreshold = Param.Unsigned(8, "Unique store/load threshold")
++    spinDetectEntries = Param.Unsigned(8, "Entries per CAM")
++    spinGate = Param.Bool(
++        False, "With spinDetector=3: disable the core in a detected loop and "
++        "restore the skipped iterations on wake-up (NXP US10963036B2)"
++    )
++    spinGateWakeLatency = Param.Unsigned(
++        0, "Cycles from the wake-up event until fetch restarts"
++    )
++    spinDetectThrottle = Param.Unsigned(
++        0, "Fetch stall cycles per fetched back-edge of the detected loop "
++        "(0 = detect and count only)"
++    )
+ 
+     renameToDecodeDelay = Param.Cycles(1, "Rename to decode delay")
+     iewToDecodeDelay = Param.Cycles(
+diff --git a/src/cpu/o3/commit.cc b/src/cpu/o3/commit.cc
+index 405ea09..0c31ad2 100644
+--- a/src/cpu/o3/commit.cc
++++ b/src/cpu/o3/commit.cc
+@@ -110,6 +110,10 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
+       fetchToCommitDelay(params.commitToFetchDelay),
+       renameWidth(params.renameWidth),
+       commitWidth(params.commitWidth),
++      spinHookOn(params.spinDetector > 0 || params.spinOracleThrottle > 0),
++      spinOracleOffsets(params.spinOraclePageOffsets),
++      spinGateOn(params.spinGate && params.spinDetector == 3),
++      spinGateWakeLat(params.spinGateWakeLatency),
+       numThreads(params.numThreads),
+       drainPending(false),
+       drainImminent(false),
+@@ -134,6 +138,13 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
+     }
+ 
+     for (ThreadID tid = 0; tid < MaxThreads; tid++) {
++        spinDet[tid].init(params.spinDetector, params.spinDetectWindow,
++                          params.spinDetectThreshold,
++                          params.spinDetectEntries);
++        spinPrevBr[tid] = false;
++        spinPrevPC[tid] = 0;
++        spinLastArmedBE[tid] = 0;
++        spinLastArmedCyc[tid] = Cycles(0);
+         commitStatus[tid] = Idle;
+         changedROBNumEntries[tid] = false;
+         trapSquash[tid] = false;
+@@ -150,6 +161,15 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
+         htmStops[tid] = 0;
+     }
+     interrupt = NoFault;
++
++    if (params.spinDetector > 0) {
++        statistics::registerResetCallback([this]() { spinPerPC.clear(); });
++        statistics::registerDumpCallback([this]() {
++            for (auto &[pc, r] : spinPerPC)
++                inform("P2PC %s %#x detections %d backedges %d cycles %d\n",
++                       name(), pc, r.detections, r.backEdges, r.cycles);
++        });
++    }
+ }
+ 
+ std::string Commit::name() const { return cpu->name() + ".commit"; }
+@@ -185,7 +205,37 @@ Commit::CommitStats::CommitStats(CPU *cpu, Commit *commit)
+       ADD_STAT(committedInstType, statistics::units::Count::get(),
+                "Class of committed instruction"),
+       ADD_STAT(commitEligibleSamples, statistics::units::Cycle::get(),
+-               "number cycles where commit BW limit reached")
++               "number cycles where commit BW limit reached"),
++      ADD_STAT(spinWindows, statistics::units::Count::get(),
++               "P2: detector windows evaluated"),
++      ADD_STAT(spinDetWindows, statistics::units::Count::get(),
++               "P2: windows judged as spinning"),
++      ADD_STAT(spinOracleBackEdges, statistics::units::Count::get(),
++               "P2: committed back-edges of the known barrier spin loop"),
++      ADD_STAT(spinOracleCovered, statistics::units::Count::get(),
++               "P2: ... of which the detector had flagged that loop"),
++      ADD_STAT(spinFalseBackEdges, statistics::units::Count::get(),
++               "P2: committed back-edges of a flagged loop that is not the "
++               "known barrier spin loop"),
++      ADD_STAT(spinFalseUserBackEdges, statistics::units::Count::get(),
++               "P2: ... of which in user space"),
++      ADD_STAT(spinArmedCycles, statistics::units::Cycle::get(),
++               "P2: cycles between consecutive committed back-edges of a "
++               "flagged loop (time spent in flagged iterations)"),
++      ADD_STAT(spinGates, statistics::units::Count::get(),
++               "P2: times the core was disabled in an idle loop"),
++      ADD_STAT(spinGatedCycles, statistics::units::Cycle::get(),
++               "P2: cycles disabled (moved from numCycles to quiesceCycles)"),
++      ADD_STAT(spinGateSkippedIters, statistics::units::Count::get(),
++               "P2: loop iterations applied on wake-up"),
++      ADD_STAT(spinGateWakeSnoop, statistics::units::Count::get(),
++               "P2: wake-ups by an invalidation of a polled line"),
++      ADD_STAT(spinGateWakeTimer, statistics::units::Count::get(),
++               "P2: wake-ups by the iteration timer"),
++      ADD_STAT(spinGateWakeIntr, statistics::units::Count::get(),
++               "P2: wake-ups by an interrupt"),
++      ADD_STAT(spinGateWakeSafety, statistics::units::Count::get(),
++               "P2: wake-ups by the periodic value check (missed snoop)")
+ {
+     using namespace statistics;
+ 
+@@ -626,6 +676,9 @@ Commit::tick()
+         }
+     }
+ 
++    if (gate.active)
++        gateTick(0);
++
+     commit();
+ 
+     markCompletedInsts();
+@@ -747,7 +800,7 @@ Commit::commit()
+ {
+     if (FullSystem) {
+         // Check if we have a interrupt and get read to handle it
+-        if (cpu->checkInterrupts(0))
++        if (!gate.active && cpu->checkInterrupts(0))
+             propagateInterrupt();
+     }
+ 
+@@ -980,6 +1033,9 @@ Commit::commitInsts()
+         } else {
+             set(pc[tid], head_inst->pcState());
+ 
++            if (spinGateOn && gatePreCommit(head_inst, num_committed))
++                break;
++
+             // Try to commit the head instruction.
+             bool commit_success = commitHead(head_inst, num_committed);
+ 
+@@ -1248,6 +1304,8 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
+     }
+ 
+     updateComInstStats(head_inst);
++    if (spinHookOn)
++        spinCommitHook(head_inst);
+ 
+     DPRINTF(Commit,
+             "[tid:%i] [sn:%llu] Committing instruction with PC %s\n",
+@@ -1344,6 +1402,412 @@ Commit::markCompletedInsts()
+     }
+ }
+ 
++bool
++Commit::isOraclePC(Addr pc) const
++{
++    if (pc >= 0x800000000000ULL)
++        return false;
++    for (Addr off : spinOracleOffsets)
++        if ((pc & 0xfff) == off)
++            return true;
++    return false;
++}
++
++uint64_t
++Commit::gateRead(Addr paddr, unsigned size)
++{
++    uint64_t v = 0;
++    RequestPtr req = std::make_shared<Request>(
++        paddr, size, 0, cpu->dataRequestorId());
++    Packet pkt(req, MemCmd::ReadReq);
++    pkt.dataStatic(&v);
++    static_cast<RequestPort &>(cpu->getDataPort()).sendFunctional(&pkt);
++    return v;
++}
++
++void
++Commit::gateWrite(Addr paddr, unsigned size, uint64_t val)
++{
++    RequestPtr req = std::make_shared<Request>(
++        paddr, size, 0, cpu->dataRequestorId());
++    Packet pkt(req, MemCmd::WriteReq);
++    pkt.dataStatic(&val);
++    static_cast<RequestPort &>(cpu->getDataPort()).sendFunctional(&pkt);
++}
++
++bool
++Commit::gateValuesChanged()
++{
++    for (auto &m : gate.mem)
++        if (gate.polled(m) && gateRead(m.paddr, m.size) != m.val.v)
++            return true;
++    return false;
++}
++
++void
++Commit::gateSnoop(Addr paddr)
++{
++    if (!gate.active || gate.wake != SpinGate::None)
++        return;
++    for (auto &m : gate.mem)
++        if (gate.polled(m) && (m.paddr >> 6) == (paddr >> 6))
++            gate.wake = SpinGate::Snoop;
++}
++
++/** At the loop head, before its first micro-op changes any state. */
++void
++Commit::gateBoundary(ThreadID tid)
++{
++    LoopIdleDetector &lp = spinLoop[tid];
++    if (!lp.active || lp.iters == 0) {       // a new loop starts here
++        gate.clear();
++    } else {
++        gate.iter++;
++        // iteration 0 was the recording itself
++        if (gate.iter > 1 && (gate.opIdx != gate.ops.size() ||
++                              gate.memIdx != gate.mem.size())) {
++            lp.abort(); gate.clear();
++            return;
++        }
++        gate.opIdx = gate.memIdx = 0;
++    }
++    const auto &rc = *cpu->getContext(tid)->getIsaPtr()
++        ->regClasses().at(IntRegClass);
++    for (int i = 0; i < 16; i++) {
++        if (!gate.regs[i].step(cpu->getArchReg(RegId(rc, i), tid),
++                               gate.iter)) {
++            lp.abort(); gate.clear();
++            return;
++        }
++    }
++    if (!lp.armed)
++        return;
++    // Iteration period: measured once per loop, then remembered.
++    if (!gate.period.count(lp.le)) {
++        if (gate.iter == 19) {
++            gate.calStart = cpu->curCycle();
++        } else if (gate.iter == 19 + 64) {
++            gate.period[lp.le] =
++                double(uint64_t(cpu->curCycle()) - gate.calStart) / 64;
++        }
++    }
++    gate.ready = gate.period.count(lp.le) && gate.selfContained();
++}
++
++/** Record the values of one committed micro-op of the loop body. */
++void
++Commit::gateRecord(const DynInstPtr &inst)
++{
++    const ThreadID tid = inst->threadNumber;
++    LoopIdleDetector &lp = spinLoop[tid];
++    auto reject = [&]() { lp.abort(); gate.clear(); };
++
++    if (inst->isAtomic() || inst->isStoreConditional() ||
++        inst->isNonSpeculative() || inst->isSerializing() ||
++        inst->isFloating() || inst->isVector() || inst->isReadBarrier() ||
++        inst->isWriteBarrier() || inst->strictlyOrdered())
++        return reject();
++
++    std::vector<uint64_t> vals;
++    bool cc = false;
++    size_t nsrc = 0;
++    for (int i = 0; i < inst->numSrcRegs(); i++)
++        if (inst->srcRegIdx(i).classValue() == IntRegClass)
++            vals.push_back(cpu->getReg(inst->renamedSrcIdx(i), tid));
++    nsrc = vals.size();
++    for (int i = 0; i < inst->numDestRegs(); i++) {
++        const auto cls = inst->destRegIdx(i).classValue();
++        if (cls == IntRegClass)
++            vals.push_back(cpu->getReg(inst->renamedDestIdx(i), tid));
++        else if (cls == CCRegClass)
++            cc = true;
++    }
++
++    const unsigned it = gate.iter;
++    if (it == 0) {
++        static const std::set<std::string> lin = {
++            "add", "addi", "sub", "subi", "mov", "movi", "lea", "limm",
++            "ld", "st", "ldbig", "stbig"};
++        gate.ops.push_back({{}, cc, lin.count(inst->staticInst->getName()) > 0});
++        for (auto v : vals)
++            gate.ops.back().vals.push_back({v, 0});
++    } else {
++        if (gate.opIdx >= gate.ops.size() ||
++            gate.ops[gate.opIdx].vals.size() != vals.size())
++            return reject();
++        auto &op = gate.ops[gate.opIdx++];
++        for (size_t i = 0; i < vals.size(); i++) {
++            if (!op.vals[i].step(vals[i], it))
++                return reject();
++            if (i < nsrc && op.vals[i].d && !op.linearOp)
++                return reject();
++        }
++    }
++
++    if (!inst->isLoad() && !inst->isStore())
++        return;
++    if (!inst->effAddrValid() || inst->effSize == 0 || inst->effSize > 8 ||
++        (inst->effAddr >> 6) != ((inst->effAddr + inst->effSize - 1) >> 6))
++        return reject();
++    const uint8_t *d = inst->isStore()
++        ? (inst->sqIdx >= 0
++           ? reinterpret_cast<const uint8_t *>(inst->sqIt->data()) : nullptr)
++        : inst->memData;
++    if (!d)
++        return reject();
++    const uint64_t v = SpinDetector::toVal(d, inst->effSize);
++    if (it == 0) {
++        gate.mem.push_back({inst->isStore(), inst->effAddr,
++                            inst->physEffAddr, inst->effSize, {v, 0}});
++    } else {
++        if (gate.memIdx >= gate.mem.size())
++            return reject();
++        auto &m = gate.mem[gate.memIdx++];
++        if (m.st != inst->isStore() || m.vaddr != inst->effAddr ||
++            m.paddr != inst->physEffAddr || m.size != inst->effSize ||
++            !m.val.step(v, it))
++            return reject();
++    }
++}
++
++/** @return true if the head must not commit (core is being disabled). */
++bool
++Commit::gatePreCommit(const DynInstPtr &inst, unsigned num_committed)
++{
++    const ThreadID tid = inst->threadNumber;
++    LoopIdleDetector &lp = spinLoop[tid];
++    if (gate.active)
++        return true;
++    if (!gate.ready || !lp.armed || inst->pcState().instAddr() != lp.ls ||
++        !spinPrevBr[tid] || spinPrevPC[tid] != lp.le ||
++        (inst->isMicroop() && !inst->isFirstMicroop()))
++        return false;
++    // the iteration that just ended must have followed the learned path
++    if (lp.pcIdx != lp.pcs.size() || gate.opIdx != gate.ops.size() ||
++        gate.memIdx != gate.mem.size())
++        return false;
++    if (interrupt != NoFault || cpu->checkInterrupts(tid) || drainPending ||
++        tcSquash[tid] || trapSquash[tid] || thread[tid]->trapPending ||
++        thread[tid]->noSquashFromTC || inst->getFault() != NoFault) {
++        gate.req = 0;
++        return false;
++    }
++    constexpr uint64_t margin = 4, min_iters = 64;
++    const uint64_t left = gate.remaining();
++    if (left < min_iters + margin)
++        return false;
++    if (!gate.req)
++        gate.req = cpu->curCycle();
++    if (num_committed > 0 || iewStage->hasStoresToWB(tid)) {
++        _nextStatus = Active;
++        return true;                      // let the loop's stores drain
++    }
++    // registers must have moved by the learned step as well
++    const auto &rc = *cpu->getContext(tid)->getIsaPtr()
++        ->regClasses().at(IntRegClass);
++    for (int i = 0; i < 16; i++) {
++        auto &r = gate.regs[i];
++        if (cpu->getArchReg(RegId(rc, i), tid) != r.v + (uint64_t)r.d) {
++            lp.abort(); gate.clear();
++            return false;
++        }
++    }
++    if (gateValuesChanged()) {            // the awaited write already came
++        lp.abort(); gate.clear();
++        return false;
++    }
++    for (auto &r : gate.regs)
++        r.v += (uint64_t)r.d;
++
++    gate.active = true;
++    gate.wake = SpinGate::None;
++    gate.start = gate.req;
++    gate.entered = cpu->curCycle();
++    gate.per = std::max(gate.period[lp.le], 0.25);
++    gate.maxIters = left - margin;
++    const double len = std::min(gate.maxIters * gate.per, 1e15);
++    gate.until = gate.start + (uint64_t)len;
++    ++stats.spinGates;
++    cpu->spinGateFetch(tid);
++    cpu->squashFromTC(tid);               // empty the pipeline, keep the PC
++    _nextStatus = Active;
++    return true;
++}
++
++void
++Commit::gateTick(ThreadID tid)
++{
++    const uint64_t now = cpu->curCycle();
++    cpu->activityThisCycle();
++    if (gate.wake == SpinGate::None) {
++        if (drainPending)
++            gate.wake = SpinGate::Drain;
++        else if (cpu->checkInterrupts(tid))
++            gate.wake = SpinGate::Intr;
++        else if (now >= gate.until)
++            gate.wake = SpinGate::Timer;
++        else if ((now - gate.entered) % 8 == 7 && gateValuesChanged())
++            gate.wake = SpinGate::Safety;
++    }
++    if (gate.wake == SpinGate::None || tcSquash[tid] ||
++        commitStatus[tid] != Running || !rob->isEmpty(tid) ||
++        !cpu->instList.empty() || now - gate.entered < 16)
++        return;
++
++    // Wake up: apply the skipped iterations (registers and memory).
++    const uint64_t n = std::min<uint64_t>(
++        (uint64_t)((now - gate.start) / gate.per), gate.maxIters);
++    const auto &rc = *cpu->getContext(tid)->getIsaPtr()
++        ->regClasses().at(IntRegClass);
++    for (int i = 0; i < 16; i++)
++        if (gate.regs[i].d)
++            cpu->setArchReg(RegId(rc, i),
++                            gate.regs[i].v + n * (uint64_t)gate.regs[i].d, tid);
++    for (auto &m : gate.mem)
++        if (m.st && m.val.d)
++            gateWrite(m.paddr, m.size, m.val.v + n * (uint64_t)m.val.d);
++
++    const uint64_t cyc = now - gate.entered;
++    stats.spinGatedCycles += cyc;
++    stats.spinGateSkippedIters += n;
++    cpu->spinGateAccount(cyc);
++    switch (gate.wake) {
++      case SpinGate::Snoop: ++stats.spinGateWakeSnoop; break;
++      case SpinGate::Timer: ++stats.spinGateWakeTimer; break;
++      case SpinGate::Intr: ++stats.spinGateWakeIntr; break;
++      case SpinGate::Safety: ++stats.spinGateWakeSafety; break;
++      default: break;
++    }
++    auto &rec = spinPerPC[spinLoop[tid].le];
++    rec.backEdges += n;
++    rec.cycles += cyc;
++    gate.active = false;
++    gate.clear();
++    spinLoop[tid].abort();
++    spinPrevBr[tid] = false;
++    spinLastArmedBE[tid] = 0;
++    cpu->spinArmedPC(tid) = 0;
++    cpu->spinUngateFetch(tid, Cycles(spinGateWakeLat));
++}
++
++void
++Commit::spinCommitHook(const DynInstPtr &inst)
++{
++    const ThreadID tid = inst->threadNumber;
++    const Addr pc = inst->pcState().instAddr();
++    const bool user = pc < 0x800000000000ULL;
++    SpinDetector &det = spinDet[tid];
++
++    // mode 3 (NXP patent rule): loop-based, checked per iteration
++    if (det.mode == 3) {
++        LoopIdleDetector &lp = spinLoop[tid];
++        if (!inst->isMicroop() || inst->isFirstMicroop()) {
++            if (spinPrevBr[tid] && pc < spinPrevPC[tid]) {
++                stats.spinWindows++;     // = learning attempts / iterations
++                if (lp.backEdge(spinPrevPC[tid], pc)) {
++                    stats.spinDetWindows++;  // = loops newly flagged
++                    spinPerPC[lp.le].detections++;
++                    if (!isOraclePC(lp.le) && spinReported.size() < 256 &&
++                        spinReported.insert(lp.le).second) {
++                        inform("P2 spin detector (mode 3) flagged a "
++                               "non-barrier loop: back-edge pc %#x\n",
++                               lp.le);
++                    }
++                }
++                if (spinGateOn)
++                    gateBoundary(tid);
++            }
++            lp.macro(pc);
++            if (spinGateOn && !lp.active)
++                gate.clear();
++        }
++        if (inst->isStore() && !inst->isAtomic() &&
++            !inst->isStoreConditional() && inst->effAddrValid() &&
++            inst->sqIdx >= 0 && inst->effSize > 0) {
++            lp.memop(pc, true, inst->effAddr,
++                     SpinDetector::toVal(reinterpret_cast<const uint8_t *>(
++                         inst->sqIt->data()), inst->effSize));
++        } else if (inst->isLoad() && inst->effAddrValid()) {
++            lp.memop(pc, false, inst->effAddr, 0);
++        }
++        if (spinGateOn && lp.active)
++            gateRecord(inst);
++        cpu->spinArmedPC(tid) = lp.armed ? lp.le : 0;
++    }
++
++    // Memory operations of this micro-op
++    if (det.mode == 1 || det.mode == 2 || det.mode == 4) {
++        if (inst->isLoad() && det.mode == 4 && inst->effAddrValid())
++            det.pollLoad(inst->effAddr);
++        if (inst->isStore() && !inst->isAtomic() &&
++            !inst->isStoreConditional() && inst->effAddrValid() &&
++            inst->sqIdx >= 0 && inst->effSize > 0) {
++            det.store(inst->effAddr,
++                      reinterpret_cast<const uint8_t *>(inst->sqIt->data()),
++                      inst->effSize);
++        } else if (inst->isLoad() && user && inst->effAddrValid()) {
++            det.load(inst->effAddr);
++        }
++    }
++
++    // Instruction (macro-op) boundary
++    if (inst->isMicroop() && !inst->isLastMicroop())
++        return;
++
++    // Backward taken direct branch = previous instruction was a direct
++    // non-call branch and we are now at a lower PC.
++    if (spinPrevBr[tid] && pc < spinPrevPC[tid]) {
++        const Addr be = spinPrevPC[tid];
++        det.lastBackEdge = be;
++        const Addr armed = cpu->spinArmedPC(tid);
++        if (isOraclePC(be)) {
++            stats.spinOracleBackEdges++;
++            if (armed == be)
++                stats.spinOracleCovered++;
++        } else if (armed && armed == be) {
++            stats.spinFalseBackEdges++;
++            if (be < 0x800000000000ULL)
++                stats.spinFalseUserBackEdges++;
++        }
++        // cycles spent in flagged loop iterations (what a gating action
++        // could save; the time between two flagged back-edges)
++        if (armed && armed == be) {
++            auto &rec = spinPerPC[be];
++            rec.backEdges++;
++            if (spinLastArmedBE[tid] == be) {
++                uint64_t dc = cpu->curCycle() - spinLastArmedCyc[tid];
++                stats.spinArmedCycles += dc;
++                rec.cycles += dc;
++            }
++            spinLastArmedBE[tid] = be;
++            spinLastArmedCyc[tid] = cpu->curCycle();
++        } else {
++            spinLastArmedBE[tid] = 0;
++        }
++    }
++    spinPrevBr[tid] = inst->isDirectCtrl() && !inst->isCall();
++    spinPrevPC[tid] = pc;
++
++    bool spin = false;
++    if ((det.mode == 1 || det.mode == 2 || det.mode == 4) &&
++        det.commitInst(user, spin)) {
++        stats.spinWindows++;
++        Addr armed = 0;
++        if (spin) {
++            stats.spinDetWindows++;
++            armed = det.lastBackEdge;
++            spinPerPC[armed].detections++;
++            if (armed && !isOraclePC(armed) && spinReported.size() < 64 &&
++                spinReported.insert(armed).second) {
++                inform("P2 spin detector (mode %d) flagged a non-barrier "
++                       "loop: back-edge pc %#x\n", det.mode, armed);
++            }
++        }
++        cpu->spinArmedPC(tid) = armed;
++        det.reset();
++    }
++}
++
+ void
+ Commit::updateComInstStats(const DynInstPtr &inst)
+ {
+diff --git a/src/cpu/o3/commit.hh b/src/cpu/o3/commit.hh
+index 5f978c8..29b192c 100644
+--- a/src/cpu/o3/commit.hh
++++ b/src/cpu/o3/commit.hh
+@@ -42,12 +42,15 @@
+ #define __CPU_O3_COMMIT_HH__
+ 
+ #include <queue>
++#include <set>
+ 
+ #include "base/statistics.hh"
+ #include "cpu/exetrace.hh"
+ #include "cpu/inst_seq.hh"
+ #include "cpu/o3/comm.hh"
+ #include "cpu/o3/dyn_inst_ptr.hh"
++#include "cpu/o3/spin_detector.hh"
++#include "cpu/o3/spin_gate.hh"
+ #include "cpu/o3/iew.hh"
+ #include "cpu/o3/limits.hh"
+ #include "cpu/o3/rename_map.hh"
+@@ -396,6 +399,41 @@ class Commit
+     /** Commit width, in instructions. */
+     const unsigned commitWidth;
+ 
++    /** P2: spin detector state (per thread) */
++    bool spinHookOn;
++    SpinDetector spinDet[MaxThreads];
++    bool spinPrevBr[MaxThreads];
++    Addr spinPrevPC[MaxThreads];
++    LoopIdleDetector spinLoop[MaxThreads];
++    Addr spinLastArmedBE[MaxThreads];
++    Cycles spinLastArmedCyc[MaxThreads];
++    std::vector<Addr> spinOracleOffsets;
++    std::set<Addr> spinReported;
++    bool isOraclePC(Addr pc) const;
++    void spinCommitHook(const DynInstPtr &inst);
++
++    /** P2: per-loop detection counters, printed at every stats dump */
++    struct SpinLoopRec
++    {
++        uint64_t detections = 0, backEdges = 0, cycles = 0;
++    };
++    std::map<Addr, SpinLoopRec> spinPerPC;
++
++    /** P2: patent action (core disabled during a detected loop) */
++    bool spinGateOn;
++    unsigned spinGateWakeLat;
++    SpinGate gate;
++    uint64_t gateRead(Addr paddr, unsigned size);
++    void gateWrite(Addr paddr, unsigned size, uint64_t val);
++    bool gateValuesChanged();
++    void gateBoundary(ThreadID tid);
++    void gateRecord(const DynInstPtr &inst);
++    bool gatePreCommit(const DynInstPtr &inst, unsigned num_committed);
++    void gateTick(ThreadID tid);
++  public:
++    void gateSnoop(Addr paddr);
++  private:
++
+     /** Number of Active Threads */
+     const ThreadID numThreads;
+ 
+@@ -495,6 +533,22 @@ class Commit
+ 
+         /** Number of cycles where the commit bandwidth limit is reached. */
+         statistics::Scalar commitEligibleSamples;
++
++        /** P2 spin detector */
++        statistics::Scalar spinWindows;
++        statistics::Scalar spinDetWindows;
++        statistics::Scalar spinOracleBackEdges;
++        statistics::Scalar spinOracleCovered;
++        statistics::Scalar spinFalseBackEdges;
++        statistics::Scalar spinFalseUserBackEdges;
++        statistics::Scalar spinArmedCycles;
++        statistics::Scalar spinGates;
++        statistics::Scalar spinGatedCycles;
++        statistics::Scalar spinGateSkippedIters;
++        statistics::Scalar spinGateWakeSnoop;
++        statistics::Scalar spinGateWakeTimer;
++        statistics::Scalar spinGateWakeIntr;
++        statistics::Scalar spinGateWakeSafety;
+     } stats;
+ };
+ 
+diff --git a/src/cpu/o3/cpu.hh b/src/cpu/o3/cpu.hh
+index faa31d6..d567557 100644
+--- a/src/cpu/o3/cpu.hh
++++ b/src/cpu/o3/cpu.hh
+@@ -96,6 +96,25 @@ class ThreadContext;
+ class CPU : public BaseCPU
+ {
+   public:
++    /** P2: commit-side spin detector arms this fetch-side PC. */
++    Addr &spinArmedPC(ThreadID tid) { return fetch.spinArmedPC[tid]; }
++    /** P2: patent action. The core is disabled / restarts fetching. */
++    void spinGateFetch(ThreadID tid) { fetch.spinGated[tid] = true; }
++    void
++    spinUngateFetch(ThreadID tid, Cycles lat)
++    {
++        fetch.spinGated[tid] = false;
++        fetch.spinStallUntil[tid] = curCycle() + lat;
++    }
++    /** Disabled cycles count as idle (quiesced) for the power model. */
++    void
++    spinGateAccount(uint64_t cyc)
++    {
++        baseStats.numCycles -= cyc;
++        cpuStats.quiesceCycles += cyc;
++    }
++    void spinGateSnoop(Addr paddr) { commit.gateSnoop(paddr); }
++
+     typedef std::list<DynInstPtr>::iterator ListIt;
+ 
+     friend class ThreadContext;
+diff --git a/src/cpu/o3/fetch.cc b/src/cpu/o3/fetch.cc
+index 03e9b6e..d2627d7 100644
+--- a/src/cpu/o3/fetch.cc
++++ b/src/cpu/o3/fetch.cc
+@@ -128,6 +128,9 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
+       retryTid(InvalidThreadID),
+       cacheBlkSize(cpu->cacheLineSize()),
+       fetchBufferSize(params.fetchBufferSize),
++      spinDetectThrottle(params.spinDetectThrottle),
++      spinOracleThrottle(params.spinOracleThrottle),
++      spinOraclePageOffsets(params.spinOraclePageOffsets),
+       fetchBufferMask(fetchBufferSize - 1),
+       fetchQueueSize(params.fetchQueueSize),
+       numThreads(params.numThreads),
+@@ -157,6 +160,9 @@ Fetch::Fetch(CPU *_cpu, const BaseO3CPUParams &params)
+     }
+ 
+     for (int i = 0; i < MaxThreads; i++) {
++        spinStallUntil[i] = Cycles(0);
++        spinArmedPC[i] = 0;
++        spinGated[i] = false;
+         fetchStatus[i] = Idle;
+         decoder[i] = nullptr;
+         pc[i].reset(params.isa[0]->newPCState());
+@@ -199,6 +205,12 @@ Fetch::FetchStatGroup::FetchStatGroup(CPU *cpu, Fetch *fetch)
+       ADD_STAT(status, statistics::units::Cycle::get(), "Fetch status cycles"),
+       ADD_STAT(predictedBranches, statistics::units::Count::get(),
+                "Number of branches that fetch has predicted taken"),
++      ADD_STAT(spinBackEdges, statistics::units::Count::get(),
++               "P2 probe: fetched spin-loop back-edge branches (oracle)"),
++      ADD_STAT(spinThrottledCycles, statistics::units::Cycle::get(),
++               "P2 probe: cycles fetch was throttled (oracle or detector)"),
++      ADD_STAT(spinDetBackEdges, statistics::units::Count::get(),
++               "P2: fetched back-edges of the detector-flagged loop"),
+       ADD_STAT(
+           miscStallCycles, statistics::units::Cycle::get(),
+           "Number of cycles fetch has spent waiting on interrupts, or bad "
+@@ -1054,6 +1066,19 @@ Fetch::buildInst(ThreadID tid, StaticInstPtr staticInst,
+     return instruction;
+ }
+ 
++bool
++Fetch::isOracleSpinBackEdge(Addr pc, Addr target) const
++{
++    // Oracle for the parsec_barrier counter spin loop: a user-space,
++    // backward branch at a known page offset (PIE base is page aligned).
++    if (pc >= 0x800000000000ULL || target >= pc)
++        return false;
++    for (Addr off : spinOraclePageOffsets)
++        if ((pc & 0xfff) == off)
++            return true;
++    return false;
++}
++
+ void
+ Fetch::fetch(bool &status_change)
+ {
+@@ -1075,6 +1100,18 @@ Fetch::fetch(bool &status_change)
+         return;
+     }
+ 
++    // P2: core disabled by the patent action, or still waking up
++    if (spinGated[tid] || (!spinOracleThrottle && !spinDetectThrottle &&
++                           cpu->curCycle() < spinStallUntil[tid]))
++        return;
++
++    // P2 probe: oracle spin throttle. Fetch nothing until the stall ends.
++    if ((spinOracleThrottle || spinDetectThrottle) &&
++        cpu->curCycle() < spinStallUntil[tid]) {
++        ++fetchStats.spinThrottledCycles;
++        return;
++    }
++
+     // Check if the FTQ is ready and process the head of the fetch target.
+     // In the non decoupled front-end ftqReady() will always return true;
+     if (!ftqReady(tid, status_change)) {
+@@ -1273,6 +1310,7 @@ Fetch::fetch(bool &status_change)
+                 newMacro |= staticInst->isLastMicroop();
+             }
+ 
++            const Addr inst_pc = this_pc.instAddr();
+             DynInstPtr instruction = buildInst(
+                     tid, staticInst, curMacroop, this_pc, *next_pc, true);
+ 
+@@ -1292,6 +1330,18 @@ Fetch::fetch(bool &status_change)
+ 
+             if (instruction->isControl()) {
+                 cpu->fetchStats[tid]->numBranches++;
++                if (spinOracleThrottle &&
++                    isOracleSpinBackEdge(inst_pc, next_pc->instAddr())) {
++                    ++fetchStats.spinBackEdges;
++                    spinStallUntil[tid] =
++                        cpu->curCycle() + Cycles(spinOracleThrottle);
++                } else if (spinDetectThrottle && spinArmedPC[tid] &&
++                           inst_pc == spinArmedPC[tid] &&
++                           next_pc->instAddr() < inst_pc) {
++                    ++fetchStats.spinDetBackEdges;
++                    spinStallUntil[tid] =
++                        cpu->curCycle() + Cycles(spinDetectThrottle);
++                }
+             }
+             if (predictedBranch) {
+                 DPRINTF(Fetch, "Branch detected with PC = %s -> targ: %s, \n",
+diff --git a/src/cpu/o3/fetch.hh b/src/cpu/o3/fetch.hh
+index 6014b29..de69169 100644
+--- a/src/cpu/o3/fetch.hh
++++ b/src/cpu/o3/fetch.hh
+@@ -504,6 +504,20 @@ class Fetch
+     /** The size of the fetch queue in micro-ops */
+     unsigned fetchQueueSize;
+ 
++  public:
++    /** P2: back-edge PC of the loop the commit-side detector flagged */
++    Addr spinArmedPC[MaxThreads];
++    /** P2: core disabled by the patent action */
++    bool spinGated[MaxThreads];
++    Cycles spinStallUntil[MaxThreads];
++  private:
++    unsigned spinDetectThrottle;
++
++    /** P2 probe: oracle spin throttle */
++    unsigned spinOracleThrottle;
++    std::vector<Addr> spinOraclePageOffsets;
++    bool isOracleSpinBackEdge(Addr pc, Addr target) const;
++
+     /** Queue of fetched instructions. Per-thread to prevent HoL blocking. */
+     std::deque<DynInstPtr> fetchQueue[MaxThreads];
+ 
+@@ -559,6 +573,10 @@ class Fetch
+         statistics::Vector status;
+         /** Stat for total number of predicted branches. */
+         statistics::Scalar predictedBranches;
++        /** P2 probe: spin back-edges seen / cycles fetch was throttled */
++        statistics::Scalar spinBackEdges;
++        statistics::Scalar spinThrottledCycles;
++        statistics::Scalar spinDetBackEdges;
+         /** Total number of cycles spent in any other state. */
+         statistics::Scalar miscStallCycles;
+         /** Total number of cycles spent in waiting for drains. */
+diff --git a/src/cpu/o3/lsq.cc b/src/cpu/o3/lsq.cc
+index da04dc5..503601e 100644
+--- a/src/cpu/o3/lsq.cc
++++ b/src/cpu/o3/lsq.cc
+@@ -493,6 +493,7 @@ LSQ::recvTimingSnoopReq(PacketPtr pkt)
+     if (pkt->isInvalidate()) {
+         DPRINTF(LSQ, "received invalidation for addr:%#x\n",
+                 pkt->getAddr());
++        cpu->spinGateSnoop(pkt->getAddr());
+         for (ThreadID tid = 0; tid < numThreads; tid++) {
+             thread[tid].checkSnoop(pkt);
+         }
+diff --git a/src/cpu/o3/spin_detector.hh b/src/cpu/o3/spin_detector.hh
+new file mode 100644
+index 0000000..fe956cd
+--- /dev/null
++++ b/src/cpu/o3/spin_detector.hh
+@@ -0,0 +1,314 @@
++/*
++ * P2: window-based spin detector (header only).
++ *
++ *  mode 1 = Wells et al., PACT'06 Spin Detection Buffer:
++ *    In every window of N committed instructions, count unique stores
++ *    (unique = address OR value differs from the other stores) and, for
++ *    user code, unique loads (address only). Spin if both < threshold.
++ *    Two fully associative CAMs of `entries` entries each.
++ *
++ *  mode 2 = counter-tolerant variant (proposed):
++ *    Same as mode 1, except the store CAM is keyed by address and keeps
++ *    (last value, delta). A store whose value is last value + delta
++ *    (a constant-stride counter such as `volatile i++`) is NOT unique.
++ *
++ *  mode 3 = NXP patent rule: see LoopIdleDetector below.
++ *
++ *  mode 4 = mode 2 + polling requirement: the window must also contain a
++ *    load from an address that no store in the window writes (the value
++ *    the loop is waiting on). A loop that only reads back its own counter
++ *    or does register-only work is not a wait loop.
++ */
++
++#ifndef __CPU_O3_SPIN_DETECTOR_HH__
++#define __CPU_O3_SPIN_DETECTOR_HH__
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++#include "base/types.hh"
++
++namespace gem5
++{
++namespace o3
++{
++
++class SpinDetector
++{
++  public:
++    struct StoreEnt { Addr addr; uint64_t val; int64_t delta; bool hasDelta; };
++
++    unsigned mode = 0;
++    unsigned window = 1024;
++    unsigned threshold = 8;
++    unsigned entries = 8;
++
++    // window state
++    unsigned nInsts = 0;
++    unsigned uniqStores = 0;
++    unsigned uniqLoads = 0;
++    bool sawUser = false;
++    std::vector<StoreEnt> stores;
++    std::vector<Addr> loads;
++    std::vector<Addr> polls;          // mode 4: load addresses (all code)
++    // most recent committed backward taken branch in this window
++    Addr lastBackEdge = 0;
++
++    void
++    init(unsigned m, unsigned w, unsigned t, unsigned e)
++    {
++        mode = m; window = w; threshold = t; entries = e;
++        reset();
++    }
++
++    void
++    reset()
++    {
++        nInsts = uniqStores = uniqLoads = 0;
++        sawUser = false;
++        stores.clear();
++        loads.clear();
++        polls.clear();
++        lastBackEdge = 0;
++    }
++
++    static uint64_t
++    toVal(const uint8_t *d, unsigned size)
++    {
++        uint64_t v = 0;
++        if (size <= 8) {
++            std::memcpy(&v, d, size);
++        } else {
++            // wide store: FNV-1a hash of the bytes (no stride possible)
++            v = 1469598103934665603ULL;
++            for (unsigned i = 0; i < size; i++)
++                v = (v ^ d[i]) * 1099511628211ULL;
++        }
++        return v;
++    }
++
++    void
++    store(Addr addr, const uint8_t *data, unsigned size)
++    {
++        if (uniqStores >= threshold)
++            return;                      // already "not spinning"
++        uint64_t v = toVal(data, size);
++        if (mode == 1) {
++            for (auto &s : stores)
++                if (s.addr == addr && s.val == v)
++                    return;              // same address and value
++            if (stores.size() < entries)
++                stores.push_back({addr, v, 0, false});
++            uniqStores++;
++            return;
++        }
++        // mode 2: keyed by address, tolerate constant-stride values
++        for (auto &s : stores) {
++            if (s.addr != addr)
++                continue;
++            if (v == s.val)
++                return;                  // silent store
++            int64_t d = (int64_t)(v - s.val);
++            if (size <= 8 && s.hasDelta && d == s.delta) {
++                s.val = v;               // counter step: not unique
++                return;
++            }
++            s.delta = d; s.hasDelta = (size <= 8); s.val = v;
++            uniqStores++;                // first step or irregular change
++            return;
++        }
++        if (stores.size() < entries)
++            stores.push_back({addr, v, 0, false});
++        uniqStores++;
++    }
++
++    void
++    pollLoad(Addr addr)
++    {
++        for (Addr a : polls)
++            if (a == addr)
++                return;
++        if (polls.size() < entries)
++            polls.push_back(addr);
++    }
++
++    bool
++    hasPoll() const
++    {
++        for (Addr a : polls) {
++            bool written = false;
++            for (auto &s : stores)
++                written |= (s.addr == a);
++            if (!written)
++                return true;
++        }
++        return false;
++    }
++
++    void
++    load(Addr addr)
++    {
++        if (uniqLoads >= threshold)
++            return;
++        for (Addr a : loads)
++            if (a == addr)
++                return;
++        if (loads.size() < entries)
++            loads.push_back(addr);
++        uniqLoads++;
++    }
++
++    /**
++     * Count one committed instruction. Returns true at the end of a
++     * window; `spin` then holds the verdict for that window.
++     */
++    bool
++    commitInst(bool user, bool &spin)
++    {
++        sawUser |= user;
++        if (++nInsts < window)
++            return false;
++        spin = uniqStores < threshold &&
++               (!sawUser || uniqLoads < threshold);
++        if (mode == 4)
++            spin = spin && hasPoll();
++        return true;
++    }
++};
++
++/**
++ * mode 3 = loop-based idle-loop rule of NXP US10963036B2 (Mathur, Jain;
++ *   filed 2018, granted 2021), as far as it can be observed at commit.
++ *
++ *   A committed backward taken non-call branch LE -> LS starts learning the
++ *   loop [LS, LE]. The loop is an idle loop if, over `learnIters` complete
++ *   iterations, every instruction passes the patent's per-type check:
++ *     - store: constant address, data is a "constant time expression"
++ *              (here: the value changes by the same delta every iteration)
++ *     - load : constant address
++ *     - branch: no taken branch whose target lies inside the body other
++ *              than the loop-back branch (no nested loop / if-then-else),
++ *              no call (execution never leaves [LS, LE])
++ *   The patent also requires compute instructions to be constant-time
++ *   expressions. Register values are not checked here, so this model is
++ *   at least as permissive as the patent for register-only loops.
++ *   Any failed check rejects the loop (the detector disarms and waits for
++ *   the next backward branch). The loop stays flagged while every later
++ *   iteration still passes.
++ */
++class LoopIdleDetector
++{
++  public:
++    struct MemOp
++    {
++        Addr pc; bool st; Addr addr; uint64_t val; int64_t delta;
++        bool hasDelta;
++    };
++
++    unsigned learnIters = 3;
++    unsigned maxBody = 256;    // macro-ops per iteration
++    unsigned maxMem = 32;      // memory micro-ops per iteration
++
++    bool active = false;
++    bool recording = false;
++    bool armed = false;
++    Addr ls = 0, le = 0;
++    unsigned iters = 0;
++    std::vector<Addr> pcs;
++    std::vector<MemOp> mem;
++    size_t pcIdx = 0, memIdx = 0;
++
++    void
++    abort()
++    {
++        active = recording = armed = false;
++        iters = 0;
++    }
++
++    /** Called at every committed backward taken branch be -> target.
++     *  Returns true if this back-edge makes the loop newly flagged. */
++    bool
++    backEdge(Addr be, Addr target)
++    {
++        if (active && be == le && target == ls) {
++            if (recording) {
++                recording = false;
++            } else if (pcIdx != pcs.size() || memIdx != mem.size()) {
++                abort();             // different path through the body
++                return startLoop(be, target);
++            }
++            pcIdx = memIdx = 0;
++            iters++;
++            if (!armed && iters >= learnIters) {
++                armed = true;
++                return true;
++            }
++            return false;
++        }
++        return startLoop(be, target);
++    }
++
++    bool
++    startLoop(Addr be, Addr target)
++    {
++        active = recording = true;
++        armed = false;
++        ls = target; le = be;
++        iters = 0;
++        pcs.clear(); mem.clear();
++        pcIdx = memIdx = 0;
++        return false;
++    }
++
++    /** Start of every committed macro-op (after backEdge()). */
++    void
++    macro(Addr pc)
++    {
++        if (!active)
++            return;
++        if (pc < ls || pc > le) {    // left the loop: exit, call, jump out
++            abort();
++            return;
++        }
++        if (recording) {
++            if (pcs.size() >= maxBody) { abort(); return; }
++            pcs.push_back(pc);
++        } else if (pcIdx >= pcs.size() || pcs[pcIdx++] != pc) {
++            abort();                 // taken branch inside the body
++        }
++    }
++
++    void
++    memop(Addr pc, bool st, Addr addr, uint64_t val)
++    {
++        if (!active)
++            return;
++        if (recording) {
++            if (mem.size() >= maxMem) { abort(); return; }
++            mem.push_back({pc, st, addr, val, 0, false});
++            return;
++        }
++        if (memIdx >= mem.size()) { abort(); return; }
++        MemOp &m = mem[memIdx++];
++        if (m.pc != pc || m.st != st || m.addr != addr) {
++            abort();                 // address is not constant
++            return;
++        }
++        if (st) {
++            int64_t d = (int64_t)(val - m.val);
++            if (!m.hasDelta) {
++                m.delta = d; m.hasDelta = true;
++            } else if (d != m.delta) {
++                abort();             // data is not a linear expression
++                return;
++            }
++            m.val = val;
++        }
++    }
++};
++
++} // namespace o3
++} // namespace gem5
++
++#endif // __CPU_O3_SPIN_DETECTOR_HH__
+diff --git a/src/cpu/o3/spin_gate.hh b/src/cpu/o3/spin_gate.hh
+new file mode 100644
+index 0000000..e675d8c
+--- /dev/null
++++ b/src/cpu/o3/spin_gate.hh
+@@ -0,0 +1,141 @@
++/*
++ * P2: action of NXP US10963036B2 (claims 1 and 9), used with detector mode 3.
++ *
++ *  Once a loop is an idle loop, the core is put in a "disabled mode": the
++ *  pipeline is emptied and fetch stops. It wakes on
++ *    - an invalidation of a line the loop polls (memory-write monitor),
++ *    - a timer set to the iteration at which a compare in the loop flips,
++ *    - an interrupt.
++ *  On wake-up the skipped iterations are applied to the registers and to the
++ *  memory the loop writes, so the thread continues in the state it would
++ *  have reached had it kept spinning.
++ *
++ *  This file holds the learned per-iteration expressions. All values must be
++ *  linear in the iteration number (value = last + n * delta); operations that
++ *  do not keep that property are only accepted on constant inputs.
++ */
++#ifndef __CPU_O3_SPIN_GATE_HH__
++#define __CPU_O3_SPIN_GATE_HH__
++
++#include <algorithm>
++#include <cstdint>
++#include <map>
++#include <vector>
++
++#include "base/types.hh"
++
++namespace gem5
++{
++namespace o3
++{
++
++struct SpinGate
++{
++    enum Wake { None, Snoop, Timer, Intr, Safety, Drain, NumWake };
++
++    struct Lin
++    {
++        uint64_t v = 0; int64_t d = 0;
++        /** @return false if the value is not linear */
++        bool
++        step(uint64_t nv, unsigned iter)
++        {
++            int64_t nd = (int64_t)(nv - v);
++            bool ok = iter < 2 || nd == d;
++            v = nv; d = nd;
++            return ok;
++        }
++    };
++    struct Op { std::vector<Lin> vals; bool cc; bool linearOp; };
++    struct Mem { bool st; Addr vaddr, paddr; unsigned size; Lin val; };
++
++    // learned loop
++    unsigned iter = 0;             // completed iterations recorded
++    std::vector<Op> ops;
++    std::vector<Mem> mem;
++    size_t opIdx = 0, memIdx = 0;
++    Lin regs[16];
++    bool ready = false;
++
++    // iteration period, remembered per loop (end PC)
++    std::map<Addr, double> period;
++    uint64_t calStart = 0;
++
++    // disabled mode
++    bool active = false;
++    Wake wake = None;
++    uint64_t start = 0, entered = 0, until = 0, req = 0, maxIters = 0;
++    double per = 0;
++
++    void
++    clear()
++    {
++        iter = 0; ops.clear(); mem.clear(); opIdx = memIdx = 0;
++        ready = false; calStart = 0; req = 0;
++    }
++
++    /** Iterations before a compare flips, for a - b moving by rel. */
++    static uint64_t
++    flip(uint64_t a, uint64_t b, int64_t rel, bool w32)
++    {
++        int64_t diff = (int64_t)(a - b);
++        if (w32) { diff = (int32_t)diff; rel = (int32_t)rel; }
++        if (!rel) return UINT64_MAX;
++        uint64_t ad = diff < 0 ? 0 - (uint64_t)diff : (uint64_t)diff;
++        uint64_t ar = rel < 0 ? 0 - (uint64_t)rel : (uint64_t)rel;
++        if (diff && (diff < 0) == (rel < 0))     // moving away: overflow
++            return ((w32 ? 1ULL << 31 : 1ULL << 63) - ad) / ar;
++        return ad / ar;
++    }
++
++    uint64_t
++    remaining() const
++    {
++        uint64_t n = UINT64_MAX;
++        for (auto &o : ops) {
++            if (!o.cc) continue;
++            for (size_t i = 0; i < o.vals.size(); i++)
++                for (int w = 0; w < 2; w++) {
++                    auto &x = o.vals[i];
++                    n = std::min(n, flip(x.v, 0, x.d, w));
++                    for (size_t j = i + 1; j < o.vals.size(); j++) {
++                        auto &y = o.vals[j];
++                        n = std::min(n, flip(x.v, y.v, x.d - y.d, w));
++                    }
++                }
++        }
++        return n;
++    }
++
++    /** A load whose value moves must read what the loop itself writes. */
++    bool
++    selfContained() const
++    {
++        for (auto &l : mem) {
++            if (l.st) continue;
++            bool own = false, overlap = false;
++            for (auto &s : mem)
++                if (s.st) {
++                    own |= s.vaddr == l.vaddr && s.size == l.size;
++                    overlap |= s.vaddr < l.vaddr + l.size &&
++                               l.vaddr < s.vaddr + s.size;
++                }
++            if ((l.val.d && !own) || (overlap && !own))
++                return false;
++        }
++        return true;
++    }
++
++    bool
++    polled(const Mem &m) const
++    {
++        if (m.st) return false;
++        for (auto &s : mem)
++            if (s.st && s.vaddr == m.vaddr) return false;
++        return true;
++    }
++};
++
++} // namespace o3
++} // namespace gem5
++#endif
