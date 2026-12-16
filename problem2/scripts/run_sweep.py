@@ -54,7 +54,7 @@ def p1_records(path):
             for k, v in acc.items()}
 
 
-def jobs(rec, only, cores=CORES, reps=1, all_base=False, first=()):
+def jobs(rec, only, cores=CORES, reps=1, all_base=False, first=(), prefix="p2sweep", extra=()):
     out = []
     for b in BENCHES:
         if only and b not in only:
@@ -65,12 +65,12 @@ def jobs(rec, only, cores=CORES, reps=1, all_base=False, first=()):
                 in_p1 = (b, c, w) in rec
                 for r in range(1, reps + 1):
                     sfx = "" if r == 1 else f"_r{r}"
-                    out.append(dict(name=f"p2sweep_{b}_c{c}_w{w}_i1{sfx}", bench=b, cores=c,
-                                    width=w, args=I1_ARGS, est=est,
+                    out.append(dict(name=f"{prefix}_{b}_c{c}_w{w}_i1{sfx}", bench=b, cores=c,
+                                    width=w, args=I1_ARGS + list(extra), est=est,
                                     tier=0 if b in first else 1))
                     if all_base or not in_p1:
-                        out.append(dict(name=f"p2sweep_{b}_c{c}_w{w}_base{sfx}", bench=b,
-                                        cores=c, width=w, args=[], est=est,
+                        out.append(dict(name=f"{prefix}_{b}_c{c}_w{w}_base{sfx}", bench=b,
+                                        cores=c, width=w, args=list(extra), est=est,
                                         tier=0 if b in first else (2 if in_p1 else 1)))
     return sorted(out, key=lambda j: (j["tier"], -j["est"]))
 
@@ -108,6 +108,8 @@ def main():
     ap.add_argument("--all-base", action="store_true",
                     help="Problem 1 기록이 있는 조합도 이 컴퓨터에서 기준선을 돌린다")
     ap.add_argument("--first", nargs="*", default=[], help="먼저 돌릴 벤치마크")
+    ap.add_argument("--pin", action="store_true",
+                    help="진단용: 스레드를 코어에 고정해서 돌린다 (이름 p2pin_..., --pin-threads)")
     ap.add_argument("--match", default="", help="이름이 이 정규식에 맞는 실행만 돌린다")
     ap.add_argument("--p1-csv", default=os.path.join(PROJ, "problem1", "results", "runs.csv"),
                     help="Problem 1 실행 기록. 이 브랜치의 것은 4코어 width 실험(PR #6) 이전 것이라 "
@@ -117,7 +119,8 @@ def main():
 
     rec = p1_records(args.p1_csv)
     # 이전 실행기가 시작해 아직 돌고 있는 실행은 다시 시작하지 않고, 끝날 때까지 자리를 차지한 것으로 센다
-    all_jobs = [j for j in jobs(rec, args.only, args.cores, args.reps, args.all_base, args.first)
+    all_jobs = [j for j in jobs(rec, args.only, args.cores, args.reps, args.all_base, args.first,
+                            *(("p2pin", ["--pin-threads"]) if args.pin else ()))
                 if re.search(args.match, j["name"])]
     adopted = {j["name"]: time.time() for j in all_jobs
                if not done(j["name"]) and adopted_alive(j["name"])}

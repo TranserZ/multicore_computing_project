@@ -78,6 +78,8 @@ p.add_argument("--spin-detect-threshold", type=int, default=8)
 p.add_argument("--wb-args", default="8 10 50 200")
 # spin limit compiled into the microbenchmark's parsec_barrier (35000 = PARSEC)
 p.add_argument("--wb-spinmax", type=int, default=35000)
+# 진단용: 스레드를 만든 순서대로 코어에 하나씩 고정한다 (bench/pin_threads.c를 게스트에서 빌드해 LD_PRELOAD)
+p.add_argument("--pin-threads", action="store_true")
 p.add_argument("--kernel", required=True)
 p.add_argument("--disk", required=True)
 args = p.parse_args()
@@ -159,7 +161,17 @@ else:
         f"parsecmgmt -a run -p {args.benchmark} -c gcc-hooks "
         f"-i {args.size} -n {args.cores};"
     )
+    pin_cmd = ""
+    if args.pin_threads:
+        _pin = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                 "..", "bench", "pin_threads.c")).read()
+        pin_cmd = (
+            "mkdir -p /tmp/pin\ncat > /tmp/pin/pin.c <<'PINEOF'\n" + _pin + "PINEOF\n"
+            "gcc -O2 -shared -fPIC /tmp/pin/pin.c -o /tmp/pin/pin.so -ldl -lpthread"
+            " && export LD_PRELOAD=/tmp/pin/pin.so && echo '[pin] preload on'\n"
+        )
     command = (
+        pin_cmd +
         "cd /home/gem5/parsec-benchmark;"
         "source env.sh;"
         + run_cmd * (args.warmup_runs + 1)
