@@ -1,0 +1,3 @@
+# 특허 구현 보완(버스 감시, 읽기 감시, test x,x) 뒤의 확인 실행
+v2_fps_patent  p2 fpsuite 1 --fpb-scale 10 --spin-detector 3 --spin-gate 1
+v2_sc_short    p2 streamcluster 8 --spin-detector 3 --spin-gate 1 --roi-max-ms 2

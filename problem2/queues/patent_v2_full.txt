@@ -1,0 +1,11 @@
+# 보완한 특허 구현으로 재측정. 8코어, ROI 전체
+v2_sc_patent_r1          p2 streamcluster 8 --spin-detector 3 --spin-gate 1
+v2_sc_patent_r2          p2 streamcluster 8 --spin-detector 3 --spin-gate 1
+v2_sc_patent_r3          p2 streamcluster 8 --spin-detector 3 --spin-gate 1
+v2_sc_patent_r4          p2 streamcluster 8 --spin-detector 3 --spin-gate 1
+v2_sc_patent_r5          p2 streamcluster 8 --spin-detector 3 --spin-gate 1
+v2_fm_patent_r1          p2 freqmine 8 --spin-detector 3 --spin-gate 1
+v2_canneal_patent_r1     p2 canneal 8 --spin-detector 3 --spin-gate 1
+v2_canneal_patent_r2     p2 canneal 8 --spin-detector 3 --spin-gate 1
+v2_bs_patent_r1          p2 blackscholes 8 --spin-detector 3 --spin-gate 1
+v2_bs_patent_r2          p2 blackscholes 8 --spin-detector 3 --spin-gate 1

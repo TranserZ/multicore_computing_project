@@ -1,0 +1,1 @@
+v2_sc_patent_detonly p2 streamcluster 8 --spin-detector 3 --roi-max-ms 2

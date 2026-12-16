@@ -35,8 +35,8 @@ def loops(r):
 
 if __name__ == "__main__":
     base = times("fps_base")
-    det = {"wells": loops("fps_wells"), "ours": loops("fps_ours"), "patent": loops("fps_patent_act")}
-    act = {"ours": times("fps_ours_act"), "patent": times("fps_patent_act")}
+    det = {"wells": loops("fps_wells"), "ours": loops("fps_ours"), "patent": loops("v2_fps_patent")}
+    act = {"ours": times("fps_ours_act"), "patent": times("v2_fps_patent")}
     rows = []
     for k, (c, v) in base.items():
         row = {"kernel": k, "base_cycles": c}
