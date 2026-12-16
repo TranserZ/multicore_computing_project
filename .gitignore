@@ -10,3 +10,7 @@ __pycache__/
 
 # Claude
 .claude/
+
+# Word 문서 (보고서 원고)
+*.docx
+*.docx:Zone.Identifier
