@@ -1,0 +1,28 @@
+# 추가 1: PARSEC 오탐을 Wells, 특허로도 (우리 제안은 p2gate_*_det2). 8코어, ROI 앞부분
+xfp_sc_wells       p2 streamcluster 8 --spin-detector 1 --roi-max-ms 2
+xfp_bs_wells       p2 blackscholes 8 --spin-detector 1 --roi-max-ms 2
+xfp_canneal_wells  p2 canneal 8 --spin-detector 1 --roi-max-ms 2
+xfp_fm_wells       p2 freqmine 8 --spin-detector 1 --roi-max-ms 2
+xfp_bs_patent      p2 blackscholes 8 --spin-detector 3 --spin-gate 1 --roi-max-ms 2
+xfp_canneal_patent p2 canneal 8 --spin-detector 3 --spin-gate 1 --roi-max-ms 2
+xfp_fm_patent      p2 freqmine 8 --spin-detector 3 --spin-gate 1 --roi-max-ms 2
+# 추가 2: 감지 설정(판정 창, 한도)에 따른 오탐과 barrier 재현율
+xfs_w512           p2 fpsuite 1 --fpb-scale 10 --spin-detector 2 --spin-detect-window 512
+xfs_w4096          p2 fpsuite 1 --fpb-scale 10 --spin-detector 2 --spin-detect-window 4096
+xfs_t4             p2 fpsuite 1 --fpb-scale 10 --spin-detector 2 --spin-detect-threshold 4
+xsc_w512           p2 streamcluster 8 --spin-detector 2 --spin-detect-window 512 --roi-max-ms 2
+xsc_w4096          p2 streamcluster 8 --spin-detector 2 --spin-detect-window 4096 --roi-max-ms 2
+xsc_t4             p2 streamcluster 8 --spin-detector 2 --spin-detect-threshold 4 --roi-max-ms 2
+# 추가 3: 늦추는 길이 - 오탐 손해와 streamcluster 이득의 균형
+xfs_thr35          p2 fpsuite 1 --fpb-scale 10 --spin-detector 2 --spin-detect-throttle 35
+xfs_thr70          p2 fpsuite 1 --fpb-scale 10 --spin-detector 2 --spin-detect-throttle 70
+cmp_sc_ours_thr35  p2 streamcluster 8 --spin-detector 2 --spin-detect-throttle 35
+cmp_sc_ours_thr70  p2 streamcluster 8 --spin-detector 2 --spin-detect-throttle 70
+# 추가 4: 특허에 깨우기 지연 1600 cycle (mwait 최소 깨우기, Falsafi ATC'16)
+cmp_sc_patent_wake1600 p2 streamcluster 8 --spin-detector 3 --spin-gate 1 --spin-gate-wake-latency 1600
+# 추가 5: 3회째 반복
+cmp_sc_patent_r3   p2 streamcluster 8 --spin-detector 3 --spin-gate 1
+cmp_sc_ours_r3     p2 streamcluster 8 --spin-detector 2 --spin-detect-throttle 140
+# 추가 6: 4코어
+cmp_sc4_patent_r1  p2 streamcluster 4 --spin-detector 3 --spin-gate 1
+cmp_sc4_ours_r1    p2 streamcluster 4 --spin-detector 2 --spin-detect-throttle 140

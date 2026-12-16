@@ -1,0 +1,15 @@
+# 우리 제안(감지 + 늦추기) vs 특허(감지 + 코어 끄기). 8코어, ROI 전체. 오래 걸리는 것부터
+cmp_sc_patent_r1      p2 streamcluster 8 --spin-detector 3 --spin-gate 1
+cmp_sc_ours_r1        p2 streamcluster 8 --spin-detector 2 --spin-detect-throttle 140
+cmp_sc_patent_r2      p2 streamcluster 8 --spin-detector 3 --spin-gate 1
+cmp_sc_ours_r2        p2 streamcluster 8 --spin-detector 2 --spin-detect-throttle 140
+cmp_fm_patent_r1      p2 freqmine 8 --spin-detector 3 --spin-gate 1
+cmp_fm_ours_r1        p2 freqmine 8 --spin-detector 2 --spin-detect-throttle 140
+cmp_canneal_patent_r1 p2 canneal 8 --spin-detector 3 --spin-gate 1
+cmp_canneal_ours_r1   p2 canneal 8 --spin-detector 2 --spin-detect-throttle 140
+cmp_canneal_patent_r2 p2 canneal 8 --spin-detector 3 --spin-gate 1
+cmp_canneal_ours_r2   p2 canneal 8 --spin-detector 2 --spin-detect-throttle 140
+cmp_bs_patent_r1      p2 blackscholes 8 --spin-detector 3 --spin-gate 1
+cmp_bs_ours_r1        p2 blackscholes 8 --spin-detector 2 --spin-detect-throttle 140
+cmp_bs_patent_r2      p2 blackscholes 8 --spin-detector 3 --spin-gate 1
+cmp_bs_ours_r2        p2 blackscholes 8 --spin-detector 2 --spin-detect-throttle 140

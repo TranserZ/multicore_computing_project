@@ -1,0 +1,7 @@
+# 오탐 묶음 (fpsuite, 1코어): 일반 계산 60개 + 경계 측정 + 진짜 대기 5개. 감지만 / 감지 + 동작
+fps_base        orig fpsuite 1 --fpb-scale 10
+fps_wells       p2   fpsuite 1 --fpb-scale 10 --spin-detector 1
+fps_ours        p2   fpsuite 1 --fpb-scale 10 --spin-detector 2
+fps_ours_act    p2   fpsuite 1 --fpb-scale 10 --spin-detector 2 --spin-detect-throttle 140
+fps_patent_act  p2   fpsuite 1 --fpb-scale 10 --spin-detector 3 --spin-gate 1
+cmp_gate_sc_short2  p2 streamcluster 8 --spin-detector 3 --spin-gate 1 --roi-max-ms 2

@@ -1,0 +1,9 @@
+# 특허(mode 3)와 개선안(mode 4): 감지만, 8코어 2 ms. 재현율(streamcluster)과 PARSEC 오감지
+p2pat_sc_c8_det3      p2 streamcluster 8 --spin-detector 3 --roi-max-ms 2
+p2pat_sc_c8_det4      p2 streamcluster 8 --spin-detector 4 --roi-max-ms 2
+p2pat_canneal_c8_det3 p2 canneal 8 --spin-detector 3 --roi-max-ms 2
+p2pat_canneal_c8_det4 p2 canneal 8 --spin-detector 4 --roi-max-ms 2
+p2pat_bs_c8_det3      p2 blackscholes 8 --spin-detector 3 --roi-max-ms 2
+p2pat_bs_c8_det4      p2 blackscholes 8 --spin-detector 4 --roi-max-ms 2
+p2pat_fm_c8_det3      p2 freqmine 8 --spin-detector 3 --roi-max-ms 2
+p2pat_fm_c8_det4      p2 freqmine 8 --spin-detector 4 --roi-max-ms 2

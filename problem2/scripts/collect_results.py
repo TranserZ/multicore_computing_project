@@ -54,10 +54,14 @@ def variant(args):
         return "baseline"
     if othr:
         return "oracle_throttle"
+    if int(opt(args, "--spin-gate", 0) or 0):
+        return "patent_gate"
     if det and dthr:
-        return {1: "original_wells_throttle", 2: "proposed_i1"}[det]
+        return {1: "original_wells_throttle", 2: "proposed_i1", 3: "patent_rule_throttle",
+                4: "proposed_poll_throttle"}[det]
     if det:
-        return {1: "detect_only_wells", 2: "detect_only_proposed"}[det]
+        return {1: "detect_only_wells", 2: "detect_only_proposed", 3: "detect_only_patent",
+                4: "detect_only_proposed_poll"}[det]
     return "p2_off"
 
 
@@ -96,9 +100,21 @@ def wb_rounds(d, roi_s):
 
 
 def main():
+    # 다른 사람이 돌린 실행은 그 사람의 out/에만 있다. 이 컴퓨터의 out/로 p2_runs.csv를
+    # 덮어쓰지 않도록, 묶음과 파일 이름을 고를 수 있게 한다.
+    #   python3 collect_results.py --groups p2fp,p2pat --out p2_fp_patent_runs.csv
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--groups", default=",".join(GROUPS))
+    ap.add_argument("--out", default="p2_runs.csv")
+    a = ap.parse_args()
+    groups = a.groups.split(",")
     runs, rounds = [], []
-    dirs = sorted(d for g in GROUPS for d in glob.glob(os.path.join(OUT, g + "_*"))
-                  if os.path.isdir(d) and "_hang" not in d and "stuck" not in d)
+    dirs = sorted(d for g in groups for d in glob.glob(os.path.join(OUT, g + "_*"))
+                  if os.path.isdir(d) and "_hang" not in d and "stuck" not in d
+                  and "_killed" not in d
+                  # nxp_estimate.py가 만든 추정(gem5 실행 아님)은 넣지 않는다
+                  and os.path.exists(os.path.join(d, "gem5_stdout.log")))
     for d in dirs:
         name = os.path.basename(d)
         args = cmdline(d)
@@ -153,15 +169,18 @@ def main():
             "sleep_pct", "throttled_pct", "spin_windows", "spin_det_windows"]
     # 실행이 여러 컴퓨터에 나뉘어 있다. 이 컴퓨터의 out/에 없는 실행은 기존 줄을 그대로 둔다.
     here = {r["name"] for r in runs}
-    runs_csv, rounds_csv = os.path.join(RES, "p2_runs.csv"), os.path.join(RES, "wb_rounds.csv")
+    runs_csv, rounds_csv = os.path.join(RES, a.out), os.path.join(RES, "wb_rounds.csv")
     if os.path.exists(runs_csv):
         runs += [r for r in csv.DictReader(open(runs_csv)) if r["name"] not in here]
         runs.sort(key=lambda r: r["name"])
+    with open(runs_csv, "w", newline="") as f:
+        w = csv.DictWriter(f, cols); w.writeheader(); w.writerows(runs)
+    if not rounds:
+        print(f"{len(runs)} runs -> {os.path.relpath(RES, PROJ)}/{a.out}")
+        return
     if os.path.exists(rounds_csv):
         rounds += [r for r in list(csv.reader(open(rounds_csv)))[1:] if r[0] not in here]
         rounds.sort(key=lambda r: r[0])  # 안정 정렬이라 실행 안의 라운드 순서는 유지된다
-    with open(runs_csv, "w", newline="") as f:
-        w = csv.DictWriter(f, cols); w.writeheader(); w.writerows(runs)
     with open(rounds_csv, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["name", "variant", "wb_point", "rep", "round",
