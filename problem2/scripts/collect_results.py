@@ -134,6 +134,7 @@ def main():
             "wb_args": opt(args, "--wb-args", ""), "wb_spinmax": opt(args, "--wb-spinmax", ""),
             "wb_point": (WB_POINT.search(name + "_") or [None, ""])[1] if "wb" in name else "",
             "rep": (REP.search(name) or [None, ""])[1],
+            "pinned": int("--pin-threads" in args),  # 스레드를 코어에 고정한 진단 실행
         }
         rj = os.path.join(d, "result.json")
         t = None
@@ -166,7 +167,7 @@ def main():
             "detector_mode", "detect_throttle_cyc", "oracle_throttle_cyc", "roi_max_ms",
             "wb_args", "wb_spinmax", "wb_point", "rep", "completed", "roi_ms", "insts", "ipc",
             "power_W", "dynamic_W", "leakage_W", "energy_J", "peak_C", "avg_C",
-            "sleep_pct", "throttled_pct", "spin_windows", "spin_det_windows"]
+            "sleep_pct", "throttled_pct", "spin_windows", "spin_det_windows", "pinned"]
     # 실행이 여러 컴퓨터에 나뉘어 있다. 이 컴퓨터의 out/에 없는 실행은 기존 줄을 그대로 둔다.
     here = {r["name"] for r in runs}
     runs_csv, rounds_csv = os.path.join(RES, a.out), os.path.join(RES, "wb_rounds.csv")

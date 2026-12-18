@@ -37,7 +37,7 @@ index 3c477c1..73ae8df 100644
      renameToDecodeDelay = Param.Cycles(1, "Rename to decode delay")
      iewToDecodeDelay = Param.Cycles(
 diff --git a/src/cpu/o3/commit.cc b/src/cpu/o3/commit.cc
-index 405ea09..0c31ad2 100644
+index 405ea09..8eaba48 100644
 --- a/src/cpu/o3/commit.cc
 +++ b/src/cpu/o3/commit.cc
 @@ -110,6 +110,10 @@ Commit::Commit(CPU *_cpu, const BaseO3CPUParams &params)
@@ -158,7 +158,7 @@ index 405ea09..0c31ad2 100644
  
      DPRINTF(Commit,
              "[tid:%i] [sn:%llu] Committing instruction with PC %s\n",
-@@ -1344,6 +1402,412 @@ Commit::markCompletedInsts()
+@@ -1344,6 +1402,440 @@ Commit::markCompletedInsts()
      }
  }
  
@@ -205,13 +205,36 @@ index 405ea09..0c31ad2 100644
 +}
 +
 +void
-+Commit::gateSnoop(Addr paddr)
++Commit::gateSnoop(Addr paddr, bool invalidate)
 +{
 +    if (!gate.active || gate.wake != SpinGate::None)
 +        return;
++    // Memory write monitor: another core takes a line the loop polls.
++    if (invalidate)
++        for (auto &m : gate.mem)
++            if (gate.polled(m) && (m.paddr >> 6) == (paddr >> 6))
++                gate.wake = SpinGate::Snoop;
++    // Memory read monitor: another core asks for data the loop would have
++    // changed. Bring it up to date before the cache answers, then wake.
 +    for (auto &m : gate.mem)
-+        if (gate.polled(m) && (m.paddr >> 6) == (paddr >> 6))
++        if (m.st && m.val.d && (m.paddr >> 6) == (paddr >> 6)) {
++            if (!gate.synced) {
++                gate.synced = true;
++                gate.syncN = gateSkipped();
++            }
++            gateWrite(m.paddr, m.size,
++                      m.val.v + gate.syncN * (uint64_t)m.val.d);
 +            gate.wake = SpinGate::Snoop;
++        }
++}
++
++/** Iterations the loop would have run since it was stopped. */
++uint64_t
++Commit::gateSkipped()
++{
++    return std::min<uint64_t>(
++        (uint64_t)((uint64_t(cpu->curCycle()) - gate.start) / gate.per),
++        gate.maxIters);
 +}
 +
 +/** At the loop head, before its first micro-op changes any state. */
@@ -288,7 +311,12 @@ index 405ea09..0c31ad2 100644
 +        static const std::set<std::string> lin = {
 +            "add", "addi", "sub", "subi", "mov", "movi", "lea", "limm",
 +            "ld", "st", "ldbig", "stbig"};
-+        gate.ops.push_back({{}, cc, lin.count(inst->staticInst->getName()) > 0});
++        bool linear = lin.count(inst->staticInst->getName()) > 0;
++        // "test r, r" (and r, r) compares r with 0 and leaves r unchanged
++        if (inst->staticInst->getName() == "and" && inst->numSrcRegs() >= 2 &&
++            nsrc == 2 && inst->srcRegIdx(0) == inst->srcRegIdx(1))
++            linear = true;
++        gate.ops.push_back({{}, cc, linear});
 +        for (auto v : vals)
 +            gate.ops.back().vals.push_back({v, 0});
 +    } else {
@@ -381,6 +409,7 @@ index 405ea09..0c31ad2 100644
 +
 +    gate.active = true;
 +    gate.wake = SpinGate::None;
++    gate.synced = false;
 +    gate.start = gate.req;
 +    gate.entered = cpu->curCycle();
 +    gate.per = std::max(gate.period[lp.le], 0.25);
@@ -406,8 +435,8 @@ index 405ea09..0c31ad2 100644
 +            gate.wake = SpinGate::Intr;
 +        else if (now >= gate.until)
 +            gate.wake = SpinGate::Timer;
-+        else if ((now - gate.entered) % 8 == 7 && gateValuesChanged())
-+            gate.wake = SpinGate::Safety;
++        else if ((now - gate.entered) % 1024 == 1023 && gateValuesChanged())
++            gate.wake = SpinGate::Safety;  // line not cached: no snoop comes
 +    }
 +    if (gate.wake == SpinGate::None || tcSquash[tid] ||
 +        commitStatus[tid] != Running || !rob->isEmpty(tid) ||
@@ -415,8 +444,7 @@ index 405ea09..0c31ad2 100644
 +        return;
 +
 +    // Wake up: apply the skipped iterations (registers and memory).
-+    const uint64_t n = std::min<uint64_t>(
-+        (uint64_t)((now - gate.start) / gate.per), gate.maxIters);
++    const uint64_t n = gate.synced ? gate.syncN : gateSkipped();
 +    const auto &rc = *cpu->getContext(tid)->getIsaPtr()
 +        ->regClasses().at(IntRegClass);
 +    for (int i = 0; i < 16; i++)
@@ -424,7 +452,7 @@ index 405ea09..0c31ad2 100644
 +            cpu->setArchReg(RegId(rc, i),
 +                            gate.regs[i].v + n * (uint64_t)gate.regs[i].d, tid);
 +    for (auto &m : gate.mem)
-+        if (m.st && m.val.d)
++        if (m.st && m.val.d && !gate.synced)
 +            gateWrite(m.paddr, m.size, m.val.v + n * (uint64_t)m.val.d);
 +
 +    const uint64_t cyc = now - gate.entered;
@@ -572,7 +600,7 @@ index 405ea09..0c31ad2 100644
  Commit::updateComInstStats(const DynInstPtr &inst)
  {
 diff --git a/src/cpu/o3/commit.hh b/src/cpu/o3/commit.hh
-index 5f978c8..29b192c 100644
+index 5f978c8..b21f439 100644
 --- a/src/cpu/o3/commit.hh
 +++ b/src/cpu/o3/commit.hh
 @@ -42,12 +42,15 @@
@@ -591,7 +619,7 @@ index 5f978c8..29b192c 100644
  #include "cpu/o3/iew.hh"
  #include "cpu/o3/limits.hh"
  #include "cpu/o3/rename_map.hh"
-@@ -396,6 +399,41 @@ class Commit
+@@ -396,6 +399,42 @@ class Commit
      /** Commit width, in instructions. */
      const unsigned commitWidth;
  
@@ -627,13 +655,14 @@ index 5f978c8..29b192c 100644
 +    bool gatePreCommit(const DynInstPtr &inst, unsigned num_committed);
 +    void gateTick(ThreadID tid);
 +  public:
-+    void gateSnoop(Addr paddr);
++    void gateSnoop(Addr paddr, bool invalidate);
++    uint64_t gateSkipped();
 +  private:
 +
      /** Number of Active Threads */
      const ThreadID numThreads;
  
-@@ -495,6 +533,22 @@ class Commit
+@@ -495,6 +534,22 @@ class Commit
  
          /** Number of cycles where the commit bandwidth limit is reached. */
          statistics::Scalar commitEligibleSamples;
@@ -657,10 +686,10 @@ index 5f978c8..29b192c 100644
  };
  
 diff --git a/src/cpu/o3/cpu.hh b/src/cpu/o3/cpu.hh
-index faa31d6..d567557 100644
+index faa31d6..81a7676 100644
 --- a/src/cpu/o3/cpu.hh
 +++ b/src/cpu/o3/cpu.hh
-@@ -96,6 +96,25 @@ class ThreadContext;
+@@ -96,6 +96,29 @@ class ThreadContext;
  class CPU : public BaseCPU
  {
    public:
@@ -681,7 +710,11 @@ index faa31d6..d567557 100644
 +        baseStats.numCycles -= cyc;
 +        cpuStats.quiesceCycles += cyc;
 +    }
-+    void spinGateSnoop(Addr paddr) { commit.gateSnoop(paddr); }
++    void
++    spinGateSnoop(Addr paddr, bool invalidate)
++    {
++        commit.gateSnoop(paddr, invalidate);
++    }
 +
      typedef std::list<DynInstPtr>::iterator ListIt;
  
@@ -826,17 +859,37 @@ index 6014b29..de69169 100644
          statistics::Scalar miscStallCycles;
          /** Total number of cycles spent in waiting for drains. */
 diff --git a/src/cpu/o3/lsq.cc b/src/cpu/o3/lsq.cc
-index da04dc5..503601e 100644
+index da04dc5..d2664fc 100644
 --- a/src/cpu/o3/lsq.cc
 +++ b/src/cpu/o3/lsq.cc
-@@ -493,6 +493,7 @@ LSQ::recvTimingSnoopReq(PacketPtr pkt)
-     if (pkt->isInvalidate()) {
-         DPRINTF(LSQ, "received invalidation for addr:%#x\n",
-                 pkt->getAddr());
-+        cpu->spinGateSnoop(pkt->getAddr());
-         for (ThreadID tid = 0; tid < numThreads; tid++) {
-             thread[tid].checkSnoop(pkt);
-         }
+@@ -1491,6 +1491,13 @@ LSQ::DcachePort::recvTimingResp(PacketPtr pkt)
+     return lsq->recvTimingResp(pkt);
+ }
+ 
++void
++LSQ::DcachePort::observeSnoop(PacketPtr pkt)
++{
++    if (pkt->isRead() || pkt->isInvalidate())
++        cpu->spinGateSnoop(pkt->getAddr(), pkt->isInvalidate());
++}
++
+ void
+ LSQ::DcachePort::recvTimingSnoopReq(PacketPtr pkt)
+ {
+diff --git a/src/cpu/o3/lsq.hh b/src/cpu/o3/lsq.hh
+index c208a9f..55c5db5 100644
+--- a/src/cpu/o3/lsq.hh
++++ b/src/cpu/o3/lsq.hh
+@@ -144,6 +144,9 @@ class LSQ
+          */
+         virtual bool isSnooping() const { return true; }
+ 
++        /** P2: bus monitor of the idle-loop controller */
++        void observeSnoop(PacketPtr pkt) override;
++
+         /** Applies throttling in recvTimingResp for incoming load responses */
+         bool throttleReadResp(PacketPtr pkt);
+     };
 diff --git a/src/cpu/o3/spin_detector.hh b/src/cpu/o3/spin_detector.hh
 new file mode 100644
 index 0000000..fe956cd
@@ -1159,16 +1212,17 @@ index 0000000..fe956cd
 +#endif // __CPU_O3_SPIN_DETECTOR_HH__
 diff --git a/src/cpu/o3/spin_gate.hh b/src/cpu/o3/spin_gate.hh
 new file mode 100644
-index 0000000..e675d8c
+index 0000000..2c2c125
 --- /dev/null
 +++ b/src/cpu/o3/spin_gate.hh
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,144 @@
 +/*
 + * P2: action of NXP US10963036B2 (claims 1 and 9), used with detector mode 3.
 + *
 + *  Once a loop is an idle loop, the core is put in a "disabled mode": the
 + *  pipeline is emptied and fetch stops. It wakes on
 + *    - an invalidation of a line the loop polls (memory-write monitor),
++ *    - a request for a line the loop writes (memory-read monitor),
 + *    - a timer set to the iteration at which a compare in the loop flips,
 + *    - an interrupt.
 + *  On wake-up the skipped iterations are applied to the registers and to the
@@ -1229,6 +1283,8 @@ index 0000000..e675d8c
 +    // disabled mode
 +    bool active = false;
 +    Wake wake = None;
++    bool synced = false;           // memory already updated by a snoop
++    uint64_t syncN = 0;
 +    uint64_t start = 0, entered = 0, until = 0, req = 0, maxIters = 0;
 +    double per = 0;
 +
@@ -1304,3 +1360,42 @@ index 0000000..e675d8c
 +} // namespace o3
 +} // namespace gem5
 +#endif
+diff --git a/src/mem/cache/cache.cc b/src/mem/cache/cache.cc
+index bcf38da..da5bb5f 100644
+--- a/src/mem/cache/cache.cc
++++ b/src/mem/cache/cache.cc
+@@ -1269,6 +1269,8 @@ Cache::recvTimingSnoopReq(PacketPtr pkt)
+         return;
+     }
+ 
++    cpuSidePort.observeSnoop(pkt);      // P2: idle-loop bus monitor
++
+     bool is_secure = pkt->isSecure();
+     CacheBlk *blk = tags->findBlock({pkt->getAddr(), is_secure});
+ 
+diff --git a/src/mem/port.hh b/src/mem/port.hh
+index 5f977aa..832d242 100644
+--- a/src/mem/port.hh
++++ b/src/mem/port.hh
+@@ -174,6 +174,11 @@ class RequestPort: public Port, public AtomicRequestProtocol,
+      */
+     virtual bool isSnooping() const { return false; }
+ 
++    /** P2: told about every timing snoop the attached cache receives, even
++     *  if the cache was initialised with a CPU that does not snoop (KVM)
++     *  and therefore does not forward it. Must not affect the packet. */
++    virtual void observeSnoop(PacketPtr pkt) {}
++
+     /**
+      * Get the address ranges of the connected responder port.
+      */
+@@ -374,6 +379,9 @@ class ResponsePort : public Port, public AtomicResponseProtocol,
+      */
+     bool isSnooping() const { return _requestPort->isSnooping(); }
+ 
++    /** P2: see RequestPort::observeSnoop(). */
++    void observeSnoop(PacketPtr pkt) { _requestPort->observeSnoop(pkt); }
++
+     /**
+      * Called by the owner to send a range change
+      */
