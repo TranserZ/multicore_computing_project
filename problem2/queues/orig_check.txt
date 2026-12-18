@@ -1,0 +1,3 @@
+# 다시 빌드한 gem5_p2 확인: streamcluster 8코어 앞 2 ms, 감지만. 이전 결과 Wells 0%, 카운터 허용 ~99%
+p2orig_chk_sc_c8_det1   p2 streamcluster 8 --spin-detector 1 --roi-max-ms 2
+p2orig_chk_sc_c8_det2   p2 streamcluster 8 --spin-detector 2 --roi-max-ms 2

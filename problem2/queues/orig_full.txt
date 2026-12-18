@@ -1,0 +1,16 @@
+# Original = Wells 감지기(mode 1) + 우리와 같은 늦추기 140 cycle. 8코어 width 4, ROI 전체.
+# Baseline / Proposed / 특허와 같은 조건 (스레드 고정 안 함). 오래 걸리는 것부터.
+p2orig_sc_c8_det1_t140_r1   p2 streamcluster 8 --spin-detector 1 --spin-detect-throttle 140
+p2orig_sc_c8_det1_t140_r2   p2 streamcluster 8 --spin-detector 1 --spin-detect-throttle 140
+p2orig_fm_c8_det1_t140_r1   p2 freqmine 8 --spin-detector 1 --spin-detect-throttle 140
+p2orig_sc_c8_det1_t140_r3   p2 streamcluster 8 --spin-detector 1 --spin-detect-throttle 140
+p2orig_sc_c8_det1_t140_r4   p2 streamcluster 8 --spin-detector 1 --spin-detect-throttle 140
+p2orig_fm_c8_det1_t140_r2   p2 freqmine 8 --spin-detector 1 --spin-detect-throttle 140
+p2orig_sc_c8_det1_t140_r5   p2 streamcluster 8 --spin-detector 1 --spin-detect-throttle 140
+# 스레드 고정 (codingosol의 고정 실험: 기준선 48.8 ms, I1 49.8 ms와 짝)
+p2orig_sc_c8_det1_t140_pin_r1   p2 streamcluster 8 --spin-detector 1 --spin-detect-throttle 140 --pin-threads
+p2orig_sc_c8_det1_t140_pin_r2   p2 streamcluster 8 --spin-detector 1 --spin-detect-throttle 140 --pin-threads
+p2orig_cn_c8_det1_t140_r1   p2 canneal 8 --spin-detector 1 --spin-detect-throttle 140
+p2orig_cn_c8_det1_t140_r2   p2 canneal 8 --spin-detector 1 --spin-detect-throttle 140
+p2orig_bs_c8_det1_t140_r1   p2 blackscholes 8 --spin-detector 1 --spin-detect-throttle 140
+p2orig_bs_c8_det1_t140_r2   p2 blackscholes 8 --spin-detector 1 --spin-detect-throttle 140
